@@ -2053,12 +2053,27 @@ export function fixKana(t) {
   return sentence ? t : r;
 }
 /** Kata khas Portugis/Spanyol yang tertinggal di teks (kode escape diabaikan). Mengembalikan kata unik berhuruf kecil. */
+/** Apakah kata `w` (berhuruf kapital) di teks asli dipakai sebagai nama: diikuti sufiks (-kun, 's), berdiri sendiri di satu baris (nama pembicara), atau kapital di tengah kalimat. */
+function nameInOrig(orig, w) {
+  if (!w || w[0] === w[0].toLowerCase()) return false;
+  const src = String(orig || '').replace(ESC, ' ');
+  const re = new RegExp(`(?<![\\p{L}])${w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\p{L}])`, 'gu');
+  for (const m of src.matchAll(re)) {
+    const before = src.slice(0, m.index), after = src.slice(m.index + w.length);
+    const lineStart = before.slice(before.lastIndexOf('\n') + 1).trim() === '', lineEnd = after.split('\n')[0].trim() === '';
+    if (/^[-\u2019']\p{L}/u.test(after)) return true; // Mais-kun, Mais's
+    if (lineStart && lineEnd) return true; // baris nama pembicara
+    const prev = before.trimEnd();
+    if (prev && !/[.!?\u2026\u3002\u300d"\u201d:]$/.test(prev) && !/\n\s*$/.test(before)) return true; // kapital di tengah kalimat
+  }
+  return false;
+}
 export function foreignWords(t, orig = '') {
   const ws = String(t || '').replace(ESC, ' ').match(/\p{L}+/gu) || [], out = new Set();
   const ow = new Set((String(orig || '').replace(ESC, ' ').toLowerCase().match(/\p{L}+/gu) || []));
   for (const w of ws) {
     const k = w.toLowerCase();
-    if (FOREIGN_W.has(k)) out.add(k);
+    if (FOREIGN_W.has(k)) { if (!nameInOrig(orig, w)) out.add(k); }
     else if (/[àâäçèéêëîïôöùûüÿœæãõñß]/.test(k) && !ow.has(k)) out.add(k); // huruf beraksen Latin yang tidak ada di sumber: ciri bahasa asing
   }
   return [...out];
