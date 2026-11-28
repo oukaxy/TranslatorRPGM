@@ -57,6 +57,16 @@ export function openDb() {
 }
 const wrap = (req) => new Promise((res, rej) => { req.onsuccess = () => res(req.result); req.onerror = () => rej(req.error); });
 export async function dbGet(store, key) { return wrap((await openDb()).transaction(store).objectStore(store).get(key)); }
+/** Membaca banyak nilai (berdasarkan key) dalam satu transaksi. */
+export async function dbGetMany(store, keys) {
+  if (!keys.length) return [];
+  const db = await openDb();
+  return new Promise((res, rej) => {
+    const t = db.transaction(store), o = t.objectStore(store), out = new Array(keys.length);
+    keys.forEach((k, i) => { const r = o.get(k); r.onsuccess = () => { out[i] = r.result; }; });
+    t.oncomplete = () => res(out); t.onerror = () => rej(t.error); t.onabort = () => rej(t.error || new Error('Transaksi dibatalkan'));
+  });
+}
 export async function dbPut(store, val) { return wrap((await openDb()).transaction(store, 'readwrite').objectStore(store).put(val)); }
 /** Menulis banyak nilai dalam satu transaksi. */
 export async function dbPutMany(store, vals) {
@@ -2253,13 +2263,11 @@ export async function translateBatch(units, o, why = new Map()) {
   } catch (e) {
     if (e.fatal || e.name === 'AbortError') throw e;
     if (e.usage) o.onUsage?.(e.usage);
-    // Error karena isi batch (400/413/422): pecah dua untuk mengisolasi teks bermasalah, dengan batas jumlah pecahan per batch.
+    // Error karena isi batch (400/413/422): pecah dua untuk mengisolasi teks bermasalah secara paralel, dengan batas jumlah pecahan per batch.
     if (e.split && units.length > 1 && (o.budget ??= { left: 12 }).left-- > 0) {
       const h2 = units.length >> 1;
-      for (const p of [units.slice(0, h2), units.slice(h2)]) {
-        const r = await translateBatch(p, o, why);
-        r.ok.forEach((v, k) => ok.set(k, v)); r.fail.forEach((v, k) => fail.set(k, v));
-      }
+      const rs = await Promise.all([translateBatch(units.slice(0, h2), o, why), translateBatch(units.slice(h2), o, why)]);
+      for (const r of rs) { r.ok.forEach((v, k) => ok.set(k, v)); r.fail.forEach((v, k) => fail.set(k, v)); }
       return { ok, fail };
     }
     units.forEach((u) => fail.set(u.id, e.message)); return { ok, fail };
@@ -2275,10 +2283,8 @@ export async function translateBatch(units, o, why = new Map()) {
   if (units.length === 1) { fail.set(units[0].id, why.get(units[0].id) || UI.badJson); return { ok, fail }; }
   const h2 = units.length >> 1;
   const parts = missing.length < units.length ? [missing] : [units.slice(0, h2), units.slice(h2)];
-  for (const p of parts) {
-    const r = await translateBatch(p, o, why);
-    r.ok.forEach((v, k) => ok.set(k, v)); r.fail.forEach((v, k) => fail.set(k, v));
-  }
+  const rs = await Promise.all(parts.map((p) => translateBatch(p, o, why)));
+  for (const r of rs) { r.ok.forEach((v, k) => ok.set(k, v)); r.fail.forEach((v, k) => fail.set(k, v)); }
   return { ok, fail };
 }
 /** Istilah glosarium (dari teks asli) yang belum muncul di terjemahan t. */
@@ -2377,14 +2383,17 @@ export async function runPool(batches, conc, delay, signal, worker) {
   if (err) throw err;
 }
 /**
- * Mode otomatis: ukuran batch menyesuaikan panjang rata-rata teks (target sekitar 2400 karakter per batch, 10 sampai 60 teks).
- * concurrency di sini adalah batas atas; jumlah yang berjalan menyesuaikan saat proses (lihat runTranslation).
+ * Mode otomatis: ukuran batch menyesuaikan panjang rata-rata teks (maks 25 teks / 2500 karakter per batch)
+ * dan dibagi rata saat kategori kecil agar semua worker berjalan paralel.
  */
 export function autoTune(todo, cfg) {
   const seen = new Set(); let chars = 0;
   for (const e of todo) { if (seen.has(e.original)) continue; seen.add(e.original); chars += maskText(e.original).text.length; }
   const avg = seen.size ? chars / seen.size : 50;
-  return { ...cfg, batchSize: Math.max(10, Math.min(80, Math.floor(3000 / (avg + 15)))), maxChars: 5000, concurrency: Math.min(12, Math.max(5, Number(cfg.concurrency) || 5)), delay: 0 };
+  const concurrency = Math.min(12, Math.max(6, Number(cfg.concurrency) || 6));
+  const baseBatch = Math.max(8, Math.min(25, Math.floor(1800 / (avg + 20))));
+  const batchSize = seen.size ? Math.max(5, Math.min(baseBatch, Math.ceil(seen.size / concurrency))) : baseBatch;
+  return { ...cfg, batchSize, maxChars: 2500, concurrency, delay: 0 };
 }
 /** Perkiraan kasar token dan biaya untuk entri yang belum selesai (belum menghitung cache). */
 export function estimateCost(entries, cfg0, src = 'ja') {
@@ -2416,78 +2425,87 @@ export async function runTranslation(project, cfg, o = {}) {
   const pos = new Map(all.map((e, i) => [e.id, i])), todo = all.filter((e) => TODO.has(e.status) && (!cats || cats.has(e.category)) && (!ids || ids.has(e.id)));
   const stat = { done: 0, error: 0, cached: 0, tokensIn: 0, tokensOut: 0, stopped: false, expOut: 0, nb: 0 };
   const auto = cfg.auto !== false, eff = auto ? autoTune(todo, cfg) : cfg;
-  // Jumlah batch yang berjalan bersamaan: mulai 6, turun saat provider membatasi, naik tiap 4 batch lancar (sampai batas konkurensi).
-  const lim = { cur: auto ? Math.min(eff.concurrency, 6) : eff.concurrency, max: eff.concurrency, active: 0, okRun: 0 };
-  let n = 0; const tick = (t) => onProgress(n + base, todo.length + base, (stat.tokensIn ? `${t} · token masuk ${stat.tokensIn}, keluar ${stat.tokensOut}` : t) + (stat.nb >= 3 && stat.tokensOut > stat.expOut * 2.5 ? ' · Token keluar jauh di atas wajar: model memakai mode berpikir. Batas token otomatis menahan lonjakan; atur manual di Pengaturan bila perlu' : ''));
+  // Jumlah batch yang berjalan bersamaan: mulai di batas konkurensi, turun saat 429, naik tiap 2 batch lancar.
+  const lim = { cur: eff.concurrency, max: eff.concurrency, active: 0, okRun: 0 };
+  let n = 0, phase = ''; const tick = (t) => onProgress(n + base, todo.length + base, (stat.tokensIn ? `${t} · token masuk ${stat.tokensIn}, keluar ${stat.tokensOut}` : t) + (stat.nb >= 3 && stat.tokensOut > stat.expOut * 2.5 ? ' · Token keluar jauh di atas wajar: model memakai mode berpikir. Batas token otomatis menahan lonjakan; atur manual di Pengaturan bila perlu' : ''));
   // Status berjalan: kemajuan khusus proses ini (bukan seluruh proyek), waktu berjalan, dan jumlah batch aktif; disegarkan tiap detik.
   const tStart = Date.now(); let gateRef = null;
   const fmtDur = (ms) => { const s = Math.round(ms / 1000), hh = Math.floor(s / 3600), mm = Math.floor((s % 3600) / 60), ss = s % 60; return hh ? `${hh}j ${mm}m` : mm ? `${mm}m ${ss}d` : `${ss}d`; };
   const act = new Map(); let bcount = 0;
   const prog = () => {
     const w = gateRef ? Math.max(gateRef.until - Date.now(), gateRef.pace) : 0, total = todo.length || 1;
-    return (w > 1500 ? `Menunggu limit provider (${Math.round(w / 1000)} dtk) · ` : '') + `${n} dari ${todo.length} teks (${Math.floor((n * 100) / total)}%) · berjalan ${fmtDur(Date.now() - tStart)} · ${lim.active} batch aktif`
+    return phase + (w > 1500 ? `Menunggu limit provider (${Math.round(w / 1000)} dtk) · ` : '') + `${n} dari ${todo.length} teks (${Math.floor((n * 100) / total)}%) · berjalan ${fmtDur(Date.now() - tStart)} · ${lim.active} batch aktif`
       + (act.size ? '\n' + [...act].slice(0, 8).map(([k, b]) => `#${k}: ${b.n} teks, ${b.ph} ${fmtDur(Date.now() - b.t0)}`).join('\n') : '');
   };
   const groups = new Map();
   for (const e of todo) { if (!groups.has(e.original)) groups.set(e.original, []); groups.get(e.original).push(e); }
-  const units = [], hits = [], gl = parseGlossary(cfg.glossary), cn = parseNotes(cfg.charNotes); let uid = 0;
+  const units = [], hits = [], gl = parseGlossary(cfg.glossary), cn = parseNotes(cfg.charNotes), ecfg = effCfg(project, cfg); let uid = 0;
   // Memori terjemahan: teks pendek yang mirip (beda angka/huruf besar) dan sudah diterjemahkan dipakai sebagai acuan agar pilihan katanya sama.
   const tm = new Map(), plain = (x) => maskText(x).tokens.length === 0;
   for (const e of all) if (e.original.length <= 120 && e.translation?.trim() && (e.status === 'done' || e.status === 'edited')) { const k = simNorm(e.original); if (!tm.has(k)) tm.set(k, e); }
+  const cands = [];
   for (const [original, entries] of groups) {
     const exact = gl.find(([a]) => a.toLowerCase() === original.trim().toLowerCase());
     if (exact) { entries.forEach((e) => hits.push({ ...e, translation: exact[1], status: 'done', error: '' })); continue; }
-    const terms = termsFor(gl, `${original}\n${entries[0].meta?.speaker || ''}`);
-    const notes = notesFor(cn, entries[0].meta?.speaker || '');
-    const key = await cacheKey(project, cfg, original, terms, notes), c = await dbGet('cache', key);
-    if (cacheOk(c, original, project.tgt)) { entries.forEach((e) => hits.push({ ...e, translation: c.text, status: 'done', error: '' })); continue; }
-    const m = maskText(original), e0 = entries[0], p = pos.get(e0.id);
-    units.push({
-      id: uid++, key, text: m.text, tokens: m.tokens, speaker: e0.meta?.speaker || '', entries, terms, notes, must: termsFor(gl, original),
-      ref: (() => { const r0 = original.length <= 120 ? tm.get(simNorm(original)) : null; return r0 && r0.original !== original && plain(r0.original) && plain(r0.translation) ? { from: r0.original.slice(0, 160), to: r0.translation.slice(0, 160) } : null; })(),
-      limit: entries.map((x) => limitFor(x, effCfg(project, cfg))).filter(Boolean).reduce((a, b) => (a ? { line: Math.min(a.line, b.line), lines: Math.min(a.lines, b.lines) } : b), null),
-      maxChars: (() => { const v = entries.map((x) => labelLimit(x, cfg)).filter(Boolean); return v.length ? Math.min(...v) : 0; })(),
-      ctx: all.slice(Math.max(0, p - 3), p).filter((x) => x.file === e0.file).map((x) => maskText(x.original).text.slice(0, 200)),
-    });
+    const sp = entries[0].meta?.speaker || '';
+    cands.push({ original, entries, terms: termsFor(gl, `${original}\n${sp}`), notes: notesFor(cn, sp) });
+  }
+  for (let i = 0; i < cands.length; i += 400) {
+    if (signal?.aborted) { stat.stopped = true; return stat; }
+    const chunk = cands.slice(i, i + 400);
+    const keys = await Promise.all(chunk.map((x) => cacheKey(project, cfg, x.original, x.terms, x.notes)));
+    const cached = await dbGetMany('cache', keys);
+    for (let j = 0; j < chunk.length; j++) {
+      const { original, entries, terms, notes } = chunk[j], key = keys[j], c = cached[j];
+      if (cacheOk(c, original, project.tgt)) { entries.forEach((e) => hits.push({ ...e, translation: c.text, status: 'done', error: '' })); continue; }
+      const m = maskText(original), e0 = entries[0], p = pos.get(e0.id);
+      units.push({
+        id: uid++, key, text: m.text, tokens: m.tokens, speaker: e0.meta?.speaker || '', entries, terms, notes, must: termsFor(gl, original),
+        ref: (() => { const r0 = original.length <= 120 ? tm.get(simNorm(original)) : null; return r0 && r0.original !== original && plain(r0.original) && plain(r0.translation) ? { from: r0.original.slice(0, 160), to: r0.translation.slice(0, 160) } : null; })(),
+        limit: entries.map((x) => limitFor(x, ecfg)).filter(Boolean).reduce((a, b) => (a ? { line: Math.min(a.line, b.line), lines: Math.min(a.lines, b.lines) } : b), null),
+        maxChars: (() => { const v = entries.map((x) => labelLimit(x, cfg)).filter(Boolean); return v.length ? Math.min(...v) : 0; })(),
+        ctx: all.slice(Math.max(0, p - 3), p).filter((x) => x.file === e0.file).map((x) => maskText(x.original).text.slice(0, 200)),
+      });
+    }
   }
   if (hits.length) { await dbPutMany('entries', hits); n += hits.length; stat.done = stat.cached = hits.length; }
   tick(prog());
-  const byId = new Map(units.map((u) => [u.id, u])); let streak = 0;
-  // Gerbang bersama: bila provider membatasi (429/5xx), semua worker menunggu dan lajunya diperlambat bertahap, lalu pulih saat sukses.
+  const byId = new Map(units.map((u) => [u.id, u])), curText = new Map(); let streak = 0;
+  // Gerbang bersama: bila provider membatasi (429), semua worker menunggu dan laju diturunkan bertahap, lalu pulih saat sukses.
   const gate = { until: 0, pace: 0 };
   const guarded = async (m) => {
     const w = Math.max(gate.until - Date.now(), gate.pace);
     if (w > 1500) tick(prog());
     if (w > 0) await sleepSig(w, signal);
-    try { const r = await chat(m, signal); gate.pace = gate.pace < 200 ? 0 : gate.pace / 2; if (auto && ++lim.okRun >= 4 && lim.cur < lim.max) { lim.cur++; lim.okRun = 0; } return r; }
-    catch (e) {
-      if (e.status === 429 || e.status >= 500) { if (auto) { lim.cur = Math.max(1, lim.cur - 1); lim.okRun = 0; } gate.until = Math.max(gate.until, Date.now() + Math.min(60000, e.retryAfter ?? 2000)); gate.pace = Math.min(5000, gate.pace ? gate.pace * 2 : 500); }
+    try {
+      const r = await chat(m, signal);
+      gate.pace = gate.pace < 150 ? 0 : Math.floor(gate.pace / 2);
+      if (auto && ++lim.okRun >= 2 && lim.cur < lim.max) { lim.cur++; lim.okRun = 0; }
+      return r;
+    } catch (e) {
+      if (e.status === 429) {
+        if (auto) { lim.cur = Math.max(1, lim.cur - 1); lim.okRun = 0; }
+        gate.until = Math.max(gate.until, Date.now() + Math.min(60000, e.retryAfter ?? 1500));
+        gate.pace = Math.min(2000, gate.pace ? gate.pace * 2 : 250);
+        throw new LlmError(e.message, { status: e.status, fatal: e.fatal, retryAfter: 0, split: e.split, noRetry: e.noRetry, usage: e.usage });
+      }
       throw e;
     }
   };
+  const checkFn = (id, t) => (!t.trim() ? UI.emptyTr : !unmaskText(t, byId.get(id).tokens).ok ? UI.tokenBad : stray(t) ? STRAY_MSG : foreignWords(t, byId.get(id).text).length ? foreignMsg(t, byId.get(id).text) : codeProblem(byId.get(id).text, t) || (lenOff(t, byId.get(id).text) ? LEN_MSG : '') || (numDiff(byId.get(id).text, t) ? NUM_MSG : ''));
+  const onUsage = (u) => { stat.tokensIn += u?.prompt_tokens || 0; stat.tokensOut += u?.completion_tokens || 0; };
+  const saveOk = async (map) => {
+    const upd = [], cache = [];
+    map.forEach((t, id) => { const u = byId.get(id), text = unmaskText(t, u.tokens).text; cache.push({ key: u.key, text, at: Date.now() }); u.entries.forEach((e) => upd.push({ ...e, translation: text, status: 'done', error: '' })); });
+    if (cache.length) { await dbPutMany('cache', cache); await dbPutMany('entries', upd); }
+    return upd.length;
+  };
   const run = async (batch) => {
-    const o2 = {
-      chat: guarded, retry: { signal }, src: project.src, tgt: project.tgt, context: batch[0].ctx, style: cfg.style,
-      check: (id, t) => (!t.trim() ? UI.emptyTr : !unmaskText(t, byId.get(id).tokens).ok ? UI.tokenBad : stray(t) ? STRAY_MSG : foreignWords(t, byId.get(id).text).length ? foreignMsg(t, byId.get(id).text) : codeProblem(byId.get(id).text, t) || (lenOff(t, byId.get(id).text) ? LEN_MSG : '') || (numDiff(byId.get(id).text, t) ? NUM_MSG : '')),
-      fixRounds: Math.max(0, Math.min(2, Number.isFinite(Number(cfg.fixRounds)) ? Math.round(Number(cfg.fixRounds)) : 1)),
-      onUsage: (u) => { stat.tokensIn += u?.prompt_tokens || 0; stat.tokensOut += u?.completion_tokens || 0; },
-    };
-    // Simpan hasil valid sesegera mungkin (checkpoint) dan selamatkan bila proses dihentikan/gagal di tengah jalan.
-    const keep = new Map(); o2.keep = keep;
-    const saveOk = async (map) => {
-      const upd = [], cache = [];
-      map.forEach((t, id) => { const u = byId.get(id), text = unmaskText(t, u.tokens).text; cache.push({ key: u.key, text, at: Date.now() }); u.entries.forEach((e) => upd.push({ ...e, translation: text, status: 'done', error: '' })); });
-      if (cache.length) { await dbPutMany('cache', cache); await dbPutMany('entries', upd); }
-      return upd.length;
-    };
-    let r; const early = new Set(); const st = act.get(batch.bn); if (st) st.ph = 'menerjemahkan'; let earlyN = 0; // unit yang sudah disimpan dan dihitung di checkpoint, supaya angka progres naik lebih awal tanpa terhitung dua kali
-    try {
-      r = await translateBatch(batch, o2);
-      earlyN = await saveOk(r.ok); r.ok.forEach((_, id) => early.add(id)); n += earlyN; stat.done += earlyN; tick(prog());
-      if (st) st.ph = 'memeriksa';
-      await glossFix(batch, r, o2); await langFix(batch, r, o2);
-    } catch (e) {
-      let c = 0; try { c = Math.max(0, (await saveOk(keep)) - earlyN); } catch { /* abaikan */ }
+    const keep = new Map(), o2 = { chat: guarded, retry: { signal }, src: project.src, tgt: project.tgt, context: batch[0].ctx, style: cfg.style, check: checkFn, onUsage, keep };
+    let r; const st = act.get(batch.bn); if (st) st.ph = 'menerjemahkan';
+    try { r = await translateBatch(batch, o2); }
+    catch (e) {
+      let c = 0; try { c = await saveOk(keep); } catch { /* abaikan */ }
       stat.done += c; n += c; tick(prog());
       throw e;
     }
@@ -2495,23 +2513,64 @@ export async function runTranslation(project, cfg, o = {}) {
     const upd = [], cache = [];
     r.ok.forEach((t, id) => {
       const u = byId.get(id), text = unmaskText(t, u.tokens).text;
+      curText.set(id, t);
       cache.push({ key: u.key, text, at: Date.now() });
       if (u.entries[0].original.length <= 120) { const k = simNorm(u.entries[0].original); if (!tm.has(k)) tm.set(k, { original: u.entries[0].original, translation: text }); }
-      u.entries.forEach((e) => upd.push({ ...e, translation: text, status: 'done', error: '' })); if (!early.has(id)) stat.done += u.entries.length;
+      u.entries.forEach((e) => upd.push({ ...e, translation: text, status: 'done', error: '' })); stat.done += u.entries.length;
     });
     r.fail.forEach((msg, id) => { byId.get(id).entries.forEach((e) => upd.push({ ...e, status: 'error', error: msg })); stat.error += byId.get(id).entries.length; });
-    await dbPutMany('cache', cache); await dbPutMany('entries', upd);
-    n += upd.length - earlyN; tick(prog());
+    if (cache.length) await dbPutMany('cache', cache);
+    if (upd.length) await dbPutMany('entries', upd);
+    n += upd.length; tick(prog());
     streak = r.ok.size ? 0 : streak + 1;
     if (streak >= 3) throw new LlmError(UI.tooMany, { fatal: true });
   };
   const work = async (batch) => {
-    while (lim.active >= lim.cur) await sleepSig(150, signal);
+    while (lim.active >= lim.cur) await sleepSig(50, signal);
     lim.active++; const bn = ++bcount; batch.bn = bn; act.set(bn, { n: batch.length, t0: Date.now(), ph: 'mulai' });
     try { await run(batch); } finally { lim.active--; act.delete(bn); }
   };
+  const runFix = async (items, label, better) => {
+    if (!items.length || signal?.aborted) return;
+    phase = label; tick(prog());
+    await runPool(makeBatches(items, eff.batchSize, eff.maxChars), eff.concurrency, eff.delay, signal, async (fb) => {
+      while (lim.active >= lim.cur) await sleepSig(50, signal);
+      lim.active++; const bn = ++bcount; act.set(bn, { n: fb.length, t0: Date.now(), ph: 'memeriksa' });
+      try {
+        const r2 = await translateBatch(fb, { chat: guarded, retry: { signal }, src: project.src, tgt: project.tgt, context: fb[0].ctx, style: cfg.style, check: checkFn, onUsage });
+        const upd = [], cache = [];
+        r2.ok.forEach((t, id) => {
+          const u = byId.get(id), prev = curText.get(id);
+          if (!u || prev == null || !better(u, t, prev)) return;
+          curText.set(id, t);
+          const text = unmaskText(t, u.tokens).text;
+          cache.push({ key: u.key, text, at: Date.now() });
+          u.entries.forEach((e) => upd.push({ ...e, translation: text, status: 'done', error: '' }));
+        });
+        if (cache.length) { await dbPutMany('cache', cache); await dbPutMany('entries', upd); }
+      } finally { lim.active--; act.delete(bn); }
+    });
+  };
   gateRef = gate; const iv = setInterval(() => tick(prog()), 1000);
-  try { await runPool(makeBatches(units, eff.batchSize, eff.maxChars), eff.concurrency, eff.delay, signal, work); }
+  try {
+    await runPool(makeBatches(units, eff.batchSize, eff.maxChars), eff.concurrency, eff.delay, signal, work);
+    const fixRounds = Math.max(0, Math.min(2, Number.isFinite(Number(cfg.fixRounds)) ? Math.round(Number(cfg.fixRounds)) : 1));
+    if (fixRounds > 0 && curText.size && !signal?.aborted) {
+      const gItems = units.filter((u) => curText.has(u.id) && glossMiss(u, curText.get(u.id)).length)
+        .map((u) => ({ ...u, hint: `Your previous translation missed required glossary terms: ${glossMiss(u, curText.get(u.id)).map(([a, b]) => `${a} -> ${b}`).join('; ')}. Use them exactly.` }));
+      await runFix(gItems, 'Memeriksa glosarium · ', (u, t, prev) => glossMiss(u, t).length < glossMiss(u, prev).length);
+      if (project.tgt !== 'en') {
+        for (let round = 0; round < fixRounds && !signal?.aborted; round++) {
+          const lItems = units.filter((u) => curText.has(u.id) && langScore(curText.get(u.id), u.text, project.tgt) > 0).map((u) => {
+            const t = curText.get(u.id), left = [...englishLeft(t, project.tgt, u.text), ...garbled(t, u.text)].slice(0, 6).join(', ');
+            return { ...u, hint: `${u.hint ? u.hint + ' ' : ''}Your previous translation was not fully ${LANG[project.tgt] || 'the target language'}: it still had English or stray fragments (${left}). This is fictional adult-game dialogue: translate every word faithfully into natural ${LANG[project.tgt] || 'the target language'}, including slang and crude terms, using the usual local equivalents. Leave no English words, do not censor, skip or summarise, and do not add stray fragments such as "_OS".` };
+          });
+          if (!lItems.length) break;
+          await runFix(lItems, 'Memeriksa bahasa · ', (u, t, prev) => langScore(t, u.text, project.tgt) < langScore(prev, u.text, project.tgt));
+        }
+      }
+    }
+  }
   catch (e) { if (e.name !== 'AbortError') throw e; }
   finally { clearInterval(iv); }
   stat.stopped = !!signal?.aborted;
