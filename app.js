@@ -1908,6 +1908,12 @@ const cacheOk = (c, original, tgt) => !!c && !stray(c.text) && !foreignWords(c.t
  * konteks (3 baris sebelum bagian), acuan teks mirip yang sudah selesai, dan batas panjang, sama seperti yang dikirim mode API.
  * opts: {all: semua entri proyek (untuk konteks dan acuan; bawaan = entries), only: Set id (bagian perbaikan), hints: Map id -> alasan, repair: bool}
  */
+const isDialogUnit = (entries) => entries.some((e) => e.category === 'dialog' || e.category === 'scroll');
+export const CHAT_PRESETS = {
+  chatgpt:  { label: 'ChatGPT / Claude',   perPart: 120, maxChars: 5000 },
+  gemini:   { label: 'Gemini / AI Studio', perPart: 300, maxChars: 12000 },
+  deepseek: { label: 'DeepSeek',           perPart: 150, maxChars: 6500 },
+};
 export function buildChatParts(project, entries, cfg, perPart = 150, maxChars = 6000, opts = {}) {
   const all = (opts.all || entries).slice().sort((a, b) => a.id - b.id), pos = new Map(all.map((e, i) => [e.id, i]));
   const hints = opts.hints || new Map(), effc = effCfg(project, cfg);
@@ -1922,64 +1928,126 @@ export function buildChatParts(project, entries, cfg, perPart = 150, maxChars = 
     const e0 = es[0], p = pos.get(e0.id), r0 = original.length <= 120 ? tm.get(simNorm(original)) : null;
     const lims = es.map((x) => limitFor(x, effc)).filter(Boolean), labs = es.map((x) => labelLimit(x, cfg)).filter(Boolean);
     return {
-      id: e0.id, original, speaker: e0.meta?.speaker || '', text: oneLine(maskText(original).text),
+      id: e0.id, original, speaker: e0.meta?.speaker || '', isDialog: isDialogUnit(es), text: oneLine(maskText(original).text),
       limit: lims.reduce((a, b) => (a ? { line: Math.min(a.line, b.line), lines: Math.min(a.lines, b.lines) } : b), null),
       maxChars: labs.length ? Math.min(...labs) : 0,
       ref: r0 && r0.original !== original && plain(r0.original) && plain(r0.translation) ? { from: oneLine(r0.original.slice(0, 160)), to: oneLine(r0.translation.slice(0, 160)) } : null,
       ctx: p == null ? [] : all.slice(Math.max(0, p - 3), p).filter((x) => x.file === e0.file).map((x) => oneLine(maskText(x.original).text.slice(0, 200))),
     };
   });
-  const batches = makeBatches(units, Math.max(10, perPart), maxChars), tgtName = LANG_NAME[project.tgt] || project.tgt;
-  return batches.map((us, i) => {
+  const basePer = Math.max(10, perPart), baseChars = Math.max(1000, maxChars);
+  const splitUi = opts.splitUi !== false && !opts.only && !opts.repair && !opts.resume;
+  const rawBatches = [];
+  if (splitUi) {
+    const uiUnits = units.filter((u) => !u.isDialog), dlgUnits = units.filter((u) => u.isDialog);
+    if (uiUnits.length) makeBatches(uiUnits, Math.min(1000, basePer * 2), Math.round(baseChars * 1.5)).forEach((us) => rawBatches.push({ kind: 'UI/Label', us }));
+    if (dlgUnits.length) makeBatches(dlgUnits, basePer, baseChars).forEach((us) => rawBatches.push({ kind: 'Dialog', us }));
+  } else {
+    makeBatches(units, basePer, baseChars).forEach((us) => rawBatches.push({ kind: '', us }));
+  }
+  const tgtName = LANG_NAME[project.tgt] || project.tgt, seenTerms = new Set(), seenNotes = new Set();
+  return rawBatches.map(({ kind, us }, i) => {
     const terms = new Map(), notes = new Map();
     us.forEach((u) => { termsFor(gl, `${u.original}\n${u.speaker}`).forEach(([a, b]) => terms.set(a, b)); notesFor(cn, u.speaker).forEach(([a, b]) => notes.set(a, b)); });
     const lines = us.map((u) => { const meta = [plainName(u.speaker), limitTag(u)].filter(Boolean).join('|'); return `[${u.id}${meta ? '|' + meta : ''}] ${u.text}`; });
     const refs = us.filter((u) => u.ref), ctx = us[0].ctx, fixes = us.filter((u) => hints.has(u.id)), limited = us.some((u) => limitTag(u));
-    const head = [
-      `# TUGAS`,
-      `Terjemahkan teks game RPG dari bahasa ${LANG_NAME[project.src] || project.src} ke bahasa ${tgtName}. ${opts.repair ? `Ini bagian perbaikan (${i + 1} dari ${batches.length}), berisi ${us.length} baris. Balasan sebelumnya untuk baris-baris ini ditolak; baca bagian CATATAN PERBAIKAN dan terjemahkan ulang dengan benar.` : `Ini bagian ${i + 1} dari ${batches.length}, berisi ${us.length} baris.`}`,
-      ``, `# ATURAN FORMAT (WAJIB)`,
-      `1. Balas HANYA dengan baris terjemahan, satu baris untuk tiap baris sumber, dengan format: [id] terjemahan`,
-      `2. Salin nomor id persis. Jangan melewatkan, menggabung, mengurutkan ulang, atau menambah baris. Jumlah baris balasan harus ${us.length}.`,
-      `3. Token seperti ⟦0⟧ dan ⟦1⟧ adalah kode game. Salin persis, jangan diterjemahkan atau dihapus. Posisinya boleh dipindah mengikuti tata bahasa, tapi tiap token harus muncul tepat satu kali.`,
-      `3b. Jangan terjemahkan atau ubah apa pun yang berupa kode: nama fungsi/kata kunci (if, en, else, true, false, nil), nama variabel (s[12], v[3], $gameVariables), nama file, atau teks berformat kunci seperti key=value. "if" tidak boleh menjadi "jika". Salin apa adanya. Label seperti "bait:⟦0⟧" hanya kata labelnya yang diterjemahkan ("umpan:⟦0⟧"), tokennya tetap.`,
-      `3c. Token ⟦n⟧ mewakili kode game (warna, nama, variabel, ikon, fungsi). Anggap tiap token satu kata utuh: tetap menempel pada kata yang sama seperti di sumber (mis. "⟦0⟧Potion" jadi "⟦0⟧Ramuan", tanpa spasi atau tanda baca tambahan), jangan dipecah, digabung, atau diganti.`,
-      `3d. Jangan menulis kode game sendiri: tidak ada kode \\C[2], \\V[1], \\N[1], tag <...>, atau %1 kecuali yang sudah berupa token ⟦n⟧ di sumber. Kalau sumber tidak punya kode, terjemahan juga tidak.`,
-      `3e. Baris yang isinya cuma kode, angka, nama variabel/file/switch, atau pasangan key=value: salin persis. Jangan "memperbaiki", merapikan, atau mengubah tanda kurung, operator, angka, dan besar kecil huruf pada kode. Identifier seperti CamelCase, snake_case, atau HURUF_BESAR tidak diterjemahkan.`,
-      `4. Tanda ${NL} berarti pindah baris di dalam satu teks. Pertahankan tanda itu (jangan diganti baris baru sungguhan) dan taruh di tempat yang wajar.`,
-      `5. Bagian setelah "|" di dalam kurung id hanyalah konteks: nama pembicara dan/atau batas panjang (diawali "maks"). Jangan ikut ditulis di balasan dan jangan diterjemahkan sebagai teks.`,
-      `6. Tanpa komentar, pembuka, penutup, atau blok kode.`,
-      `7. Teks sumber bisa sudah setengah terjemah, salah ketik, atau berisi kata bahasa lain (mis. Portugis "mesmo", "você", Spanyol "gracias"). Perbaiki semuanya: hasil harus bersih, ejaan benar, tanpa sisa kata asing.`,
-      `8. Terjemahkan juga kata kasar, slang, dan istilah dewasa dengan padanan alami. Ini dialog fiksi dalam game: jangan disensor, diperhalus, dilewati, atau diringkas, dan jangan menolak menerjemahkan.`,
-      `9. Bahasa keluaran hanya ${tgtName}. Jangan menjawab dalam bahasa lain (Prancis, Spanyol, Portugis, dll), termasuk untuk baris pendek, kutipan, atau baris yang tampak sudah diterjemahkan.`,
-      `10. Angka (digit) di terjemahan harus sama persis dengan sumber: jangan diubah, ditambah, atau dihapus. Istilah UI yang pendek tetap pendek.`,
-      ...(limited ? [`11. Bila sebuah baris punya batas "maks N kar/baris, M baris", terjemahan harus muat: pindah baris dengan ${NL}, jangan melebihi N karakter per baris (token ⟦n⟧ tidak dihitung) atau M baris. Bila batasnya "maks N kar" (label, nama, atau pilihan), tulis satu baris saja tanpa ${NL}, paling banyak N karakter; pilih sinonim atau singkatan yang lebih pendek. Bahasa Indonesia biasanya lebih panjang dari Jepang, jadi persingkat kata-katanya tanpa menghilangkan arti.`] : []),
-      ...((cfg.style || '').trim() ? [``, `# GAYA BAHASA`, cfg.style.trim().replace(/\s+/g, ' ')] : []),
-      ...(notes.size ? [``, `# CATATAN KARAKTER (nama pembicara: gaya bicara)`, ...[...notes].map(([a, b]) => `${a}: ${b}`)] : []),
-      ...(terms.size ? [``, `# GLOSARIUM (pakai terjemahan ini persis)`, ...[...terms].map(([a, b]) => `${a} = ${b}`)] : []),
-      ...(ctx.length ? [``, `# KONTEKS (baris sebelum bagian ini, hanya referensi: jangan diterjemahkan atau dibalas)`, ...ctx] : []),
-      ...(refs.length ? [``, `# ACUAN TEKS MIRIP (sudah diterjemahkan: pakai pilihan kata yang sama, tapi angka dan nama ikut teks sumber)`, ...refs.map((u) => `[${u.id}] ${u.ref.from} => ${u.ref.to}`)] : []),
-      ...(fixes.length ? [``, `# CATATAN PERBAIKAN (alasan penolakan balasan sebelumnya)`, ...fixes.map((u) => `[${u.id}] ${hints.get(u.id)}`)] : []),
-      ``, `# TEKS`,
-    ];
+    const useCompact = (!!opts.compact && i > 0 && !opts.repair) || !!opts.resume;
+    let head;
+    if (opts.resume) {
+      head = [
+        `# LANJUTKAN (JAWABAN TERPOTONG)`,
+        `Jawaban sebelumnya terpotong. Lanjutkan menerjemahkan sisa ${us.length} baris berikut ke bahasa ${tgtName} dengan format wajib: [id] terjemahan`,
+        `Pertahankan nomor id persis, token ⟦n⟧, tanda baris baru ${NL}, angka, serta tanpa pembuka/penutup/blok kode.`,
+        ...(notes.size ? [``, `# CATATAN KARAKTER`, ...[...notes].map(([a, b]) => `${a}: ${b}`)] : []),
+        ...(terms.size ? [``, `# GLOSARIUM`, ...[...terms].map(([a, b]) => `${a} = ${b}`)] : []),
+        ...(refs.length ? [``, `# ACUAN TEKS MIRIP`, ...refs.map((u) => `[${u.id}] ${u.ref.from} => ${u.ref.to}`)] : []),
+        ``, `# TEKS`,
+      ];
+    } else if (useCompact) {
+      const newTerms = [...terms].filter(([a]) => !seenTerms.has(a));
+      const newNotes = [...notes].filter(([a]) => !seenNotes.has(a));
+      newTerms.forEach(([a]) => seenTerms.add(a));
+      newNotes.forEach(([a]) => seenNotes.add(a));
+      head = [
+        `# LANJUTAN BAGIAN ${i + 1} DARI ${rawBatches.length}${kind ? ` (${kind})` : ''} · ${us.length} BARIS`,
+        `Ikuti aturan format, gaya bahasa, dan glosarium yang sama seperti Bagian 1: balas HANYA ${us.length} baris berformat [id] terjemahan, pertahankan token ⟦n⟧ & tanda ${NL}, tanpa komentar atau blok kode.`,
+        ...(newNotes.length ? [``, `# CATATAN KARAKTER BARU`, ...newNotes.map(([a, b]) => `${a}: ${b}`)] : []),
+        ...(newTerms.length ? [``, `# GLOSARIUM TAMBAHAN`, ...newTerms.map(([a, b]) => `${a} = ${b}`)] : []),
+        ...(ctx.length ? [``, `# KONTEKS (referensi saja)`, ...ctx] : []),
+        ...(refs.length ? [``, `# ACUAN TEKS MIRIP`, ...refs.map((u) => `[${u.id}] ${u.ref.from} => ${u.ref.to}`)] : []),
+        ``, `# TEKS`,
+      ];
+    } else {
+      [...terms.keys()].forEach((a) => seenTerms.add(a));
+      [...notes.keys()].forEach((a) => seenNotes.add(a));
+      head = [
+        `# TUGAS`,
+        `Terjemahkan teks game RPG dari bahasa ${LANG_NAME[project.src] || project.src} ke bahasa ${tgtName}. ${opts.repair ? `Ini bagian perbaikan (${i + 1} dari ${rawBatches.length}), berisi ${us.length} baris. Balasan sebelumnya untuk baris-baris ini ditolak; baca bagian CATATAN PERBAIKAN dan terjemahkan ulang dengan benar.` : `Ini bagian ${i + 1} dari ${rawBatches.length}${kind ? ` (${kind})` : ''}, berisi ${us.length} baris.`}`,
+        ``, `# ATURAN FORMAT (WAJIB)`,
+        `1. Balas HANYA dengan baris terjemahan, satu baris untuk tiap baris sumber, dengan format: [id] terjemahan`,
+        `2. Salin nomor id persis. Jangan melewatkan, menggabung, mengurutkan ulang, atau menambah baris. Jumlah baris balasan harus ${us.length}.`,
+        `3. Token seperti ⟦0⟧ dan ⟦1⟧ adalah kode game. Salin persis, jangan diterjemahkan atau dihapus. Posisinya boleh dipindah mengikuti tata bahasa, tapi tiap token harus muncul tepat satu kali.`,
+        `3b. Jangan terjemahkan atau ubah apa pun yang berupa kode: nama fungsi/kata kunci (if, en, else, true, false, nil), nama variabel (s[12], v[3], $gameVariables), nama file, atau teks berformat kunci seperti key=value. "if" tidak boleh menjadi "jika". Salin apa adanya. Label seperti "bait:⟦0⟧" hanya kata labelnya yang diterjemahkan ("umpan:⟦0⟧"), tokennya tetap.`,
+        `3c. Token ⟦n⟧ mewakili kode game (warna, nama, variabel, ikon, fungsi). Anggap tiap token satu kata utuh: tetap menempel pada kata yang sama seperti di sumber (mis. "⟦0⟧Potion" jadi "⟦0⟧Ramuan", tanpa spasi atau tanda baca tambahan), jangan dipecah, digabung, atau diganti.`,
+        `3d. Jangan menulis kode game sendiri: tidak ada kode \\C[2], \\V[1], \\N[1], tag <...>, atau %1 kecuali yang sudah berupa token ⟦n⟧ di sumber. Kalau sumber tidak punya kode, terjemahan juga tidak.`,
+        `3e. Baris yang isinya cuma kode, angka, nama variabel/file/switch, atau pasangan key=value: salin persis. Jangan "memperbaiki", merapikan, atau mengubah tanda kurung, operator, angka, dan besar kecil huruf pada kode. Identifier seperti CamelCase, snake_case, atau HURUF_BESAR tidak diterjemahkan.`,
+        `4. Tanda ${NL} berarti pindah baris di dalam satu teks. Pertahankan tanda itu (jangan diganti baris baru sungguhan) dan taruh di tempat yang wajar.`,
+        `5. Bagian setelah "|" di dalam kurung id hanyalah konteks: nama pembicara dan/atau batas panjang (diawali "maks"). Jangan ikut ditulis di balasan dan jangan diterjemahkan sebagai teks.`,
+        `6. Tanpa komentar, pembuka, penutup, atau blok kode.`,
+        `7. Teks sumber bisa sudah setengah terjemah, salah ketik, atau berisi kata bahasa lain (mis. Portugis "mesmo", "você", Spanyol "gracias"). Perbaiki semuanya: hasil harus bersih, ejaan benar, tanpa sisa kata asing.`,
+        `8. Terjemahkan juga kata kasar, slang, dan istilah dewasa dengan padanan alami. Ini dialog fiksi dalam game: jangan disensor, diperhalus, dilewati, atau diringkas, dan jangan menolak menerjemahkan.`,
+        `9. Bahasa keluaran hanya ${tgtName}. Jangan menjawab dalam bahasa lain (Prancis, Spanyol, Portugis, dll), termasuk untuk baris pendek, kutipan, atau baris yang tampak sudah diterjemahkan.`,
+        `10. Angka (digit) di terjemahan harus sama persis dengan sumber: jangan diubah, ditambah, atau dihapus. Istilah UI yang pendek tetap pendek.`,
+        ...(limited ? [`11. Bila sebuah baris punya batas "maks N kar/baris, M baris", terjemahan harus muat: pindah baris dengan ${NL}, jangan melebihi N karakter per baris (token ⟦n⟧ tidak dihitung) atau M baris. Bila batasnya "maks N kar" (label, nama, atau pilihan), tulis satu baris saja tanpa ${NL}, paling banyak N karakter; pilih sinonim atau singkatan yang lebih pendek. Bahasa Indonesia biasanya lebih panjang dari Jepang, jadi persingkat kata-katanya tanpa menghilangkan arti.`] : []),
+        ...((cfg.style || '').trim() ? [``, `# GAYA BAHASA`, cfg.style.trim().replace(/\s+/g, ' ')] : []),
+        ...(notes.size ? [``, `# CATATAN KARAKTER (nama pembicara: gaya bicara)`, ...[...notes].map(([a, b]) => `${a}: ${b}`)] : []),
+        ...(terms.size ? [``, `# GLOSARIUM (pakai terjemahan ini persis)`, ...[...terms].map(([a, b]) => `${a} = ${b}`)] : []),
+        ...(ctx.length ? [``, `# KONTEKS (baris sebelum bagian ini, hanya referensi: jangan diterjemahkan atau dibalas)`, ...ctx] : []),
+        ...(refs.length ? [``, `# ACUAN TEKS MIRIP (sudah diterjemahkan: pakai pilihan kata yang sama, tapi angka dan nama ikut teks sumber)`, ...refs.map((u) => `[${u.id}] ${u.ref.from} => ${u.ref.to}`)] : []),
+        ...(fixes.length ? [``, `# CATATAN PERBAIKAN (alasan penolakan balasan sebelumnya)`, ...fixes.map((u) => `[${u.id}] ${hints.get(u.id)}`)] : []),
+        ``, `# TEKS`,
+      ];
+    }
     const foot = [``, `# AKHIR. Balas sekarang dengan ${us.length} baris berformat [id] terjemahan, tanpa teks lain.`];
-    return { index: i + 1, total: batches.length, count: us.length, ids: us.map((u) => u.id), repair: !!opts.repair, text: [...head, ...lines, ...foot].join('\n') + '\n' };
+    return { index: i + 1, total: rawBatches.length, kind, compact: useCompact, count: us.length, ids: us.map((u) => u.id), repair: !!opts.repair, resume: !!opts.resume, text: [...head, ...lines, ...foot].join('\n') + '\n' };
   });
 }
-/** Baca balasan AI. Baris tanpa nomor di antara dua baris bernomor dianggap lanjutan baris sebelumnya; yang di awal atau akhir dibuang. */
+/** Baca balasan AI (tahan variasi format Markdown **[id]**, `[id]`, 【id】, tabel | [id] | teks |, hingga fallback JSON). */
+const CHAT_LINE_RE = /^(?:(?:[-*•]|\d+[.)])\s*)?(?:[*_`~]{1,3})?[\[\【［〔](\d+)(?:\|[^\]】］〕]*)?[\]\】］〕](?:[*_`~]{1,3})?(?:[:：](?:[*_`~]{1,3})?\s*|\s+|$)(.*)$/;
+const CHAT_TABLE_RE = /^\|\s*(?:[*_`~]{1,3})?(?:[\[\【［〔](\d+)(?:\|[^\]】］〕]*)?[\]\】］〕]|(\d+))(?:[*_`~]{1,3})?\s*\|\s*(.*?)\s*\|?\s*$/;
 export function parseChatReply(text, ids = null) {
   const rows = []; let pending = [], ignored = 0, src = String(text).replace(/\r\n/g, '\n');
-  // Bila baris baru hilang saat disalin (semua baris tergabung jadi satu), pecah di setiap penanda [id] yang id-nya dikenal.
-  if (ids && (src.match(/^\s*(?:(?:[-*•]|\d+[.)])\s*)?\[\d+(?:\|[^\]]*)?\]/gm) || []).length <= 1) {
-    src = src.replace(/(\S)[ \t]*(\[(\d+)(?:\|[^\]]*)?\])/g, (m, pre, mark, id) => (ids.has(Number(id)) ? `${pre}\n${mark}` : m));
+  // Bila baris baru hilang saat disalin (semua baris tergabung jadi satu), pecah di setiap penanda [id] / 【id】 yang id-nya dikenal.
+  if (ids && (src.match(/^\s*(?:(?:[-*•]|\d+[.)])\s*)?(?:[*_`~]{1,3})?[\[\【［〔]\d+(?:\|[^\]】］〕]*)?[\]\】］〕]/gm) || []).length <= 1) {
+    src = src.replace(/(\S)[ \t]*((?:[*_`~]{1,3})?[\[\【［〔](\d+)(?:\|[^\]】］〕]*)?[\]\】］〕](?:[*_`~]{1,3})?)/g, (m, pre, mark, id) => (ids.has(Number(id)) ? `${pre}\n${mark}` : m));
   }
   for (const raw of src.split('\n')) {
-    const line = raw.trim(); if (!line || /^```/.test(line)) continue;
-    const m = line.match(/^(?:(?:[-*•]|\d+[.)])\s*)?\[(\d+)(?:\|[^\]]*)?\]\s*(.*)$/);
-    if (m) { if (pending.length) { if (rows.length) rows[rows.length - 1].text += NL + pending.join(NL); else ignored += pending.length; pending = []; } rows.push({ id: Number(m[1]), text: m[2] }); }
-    else pending.push(line);
+    const line = raw.trim(); if (!line || /^```/.test(line) || /^\|?[\s:-]+\|[\s|:-]*$/.test(line)) continue;
+    let m = line.match(CHAT_LINE_RE);
+    if (!m && line.startsWith('|')) {
+      const tm = line.match(CHAT_TABLE_RE);
+      if (tm) {
+        const tid = Number(tm[1] ?? tm[2]);
+        if (tm[1] || !ids || ids.has(tid)) m = [line, String(tid), tm[3]];
+      }
+    }
+    if (m) {
+      if (pending.length) { if (rows.length) rows[rows.length - 1].text += NL + pending.join(NL); else ignored += pending.length; pending = []; }
+      rows.push({ id: Number(m[1]), text: m[2] });
+    } else pending.push(line);
   }
   ignored += pending.length;
+  // Fallback bila AI membalas memakai JSON {"id": "teks"} atau [{"id":..., "text":...}]
+  if (!rows.length) {
+    const jArr = toArray(parseJsonLoose(src));
+    if (jArr?.length) {
+      for (const x of jArr) {
+        const id = Number(x?.id);
+        if (Number.isFinite(id) && typeof x?.text === 'string') rows.push({ id, text: x.text });
+      }
+      if (rows.length) ignored = 0;
+    }
+  }
   return { rows, ignored };
 }
 /**
@@ -2242,6 +2310,8 @@ export async function llmChat(cfg, messages, signal, fetchFn = fetch, onLine = n
       const fatal = s !== 429 && s < 500 && !split;
       throw new LlmError(`Provider menolak permintaan (${s}). ${d || (fatal ? 'Periksa model di Pengaturan' : 'Coba lagi nanti')}`.trim(), { status: s, fatal, retryAfter, split, noRetry: split });
     }
+    const extractContent = (v) => (typeof v === 'string' ? v : Array.isArray(v) ? v.map((x) => (typeof x === 'string' ? x : x?.text || '')).join('') : '');
+    const isBlockedReason = (r) => /content_filter|safety|prohibited|refusal|block/i.test(String(r || ''));
     const ct = res.headers?.get?.('content-type') || '';
     if (wantStream && res.body && /text\/event-stream/i.test(ct)) {
       const reader = res.body.getReader(), dec = new TextDecoder();
@@ -2250,7 +2320,7 @@ export async function llmChat(cfg, messages, signal, fetchFn = fetch, onLine = n
       const emitLine = (raw) => {
         const rawLine = raw.trim();
         if (!rawLine || /^```/.test(rawLine)) return;
-        const m = rawLine.match(/^(?:(?:[-*•]|\d+[.)])\s*)?\[(\d+)(?:\|[^\]]*)?\]\s*(.*)$/);
+        const m = rawLine.match(CHAT_LINE_RE);
         if (m) onLine(Number(m[1]), m[2].replace(nlRe, '\n'));
       };
       const emitReadyLines = (flush = false) => {
@@ -2277,8 +2347,8 @@ export async function llmChat(cfg, messages, signal, fetchFn = fetch, onLine = n
             if (chunk.usage) usage = chunk.usage;
             const ch = chunk.choices?.[0];
             if (ch?.finish_reason) finishReason = ch.finish_reason;
-            const delta = ch?.delta?.content;
-            if (typeof delta === 'string' && delta) {
+            const delta = extractContent(ch?.delta?.content ?? ch?.message?.content);
+            if (delta) {
               full += delta;
               lineBuf += delta;
               if (lineBuf.includes('<think')) inThink = true;
@@ -2297,17 +2367,25 @@ export async function llmChat(cfg, messages, signal, fetchFn = fetch, onLine = n
       if (!inThink) emitReadyLines(true);
       if (finishReason === 'length') { capBoost = Math.min(3, capBoost * 1.5); throw new LlmError(UI.tooLong, { split: true, noRetry: true, usage }); }
       const text = full.replace(/<think(?:ing)?>[\s\S]*?<\/think(?:ing)?>/gi, '').trim();
-      if (!text) throw new LlmError(UI.badResp);
+      if (!text) {
+        // Jika stream kosong bukan karena filter konten, coba sekali tanpa stream agar aman dari quirk SSE provider.
+        if (!isBlockedReason(finishReason) && !signal?.aborted) {
+          clearTimeout(timer); signal?.removeEventListener('abort', onAbort);
+          return llmChat(cfg, messages, signal, fetchFn, null);
+        }
+        throw new LlmError(UI.badResp, { split: true, noRetry: true, usage });
+      }
       return { text, usage };
     }
-    const j = await res.json().catch((e) => { if (timedOut) throw new LlmError(UI.timeout); return null; }), content = j?.choices?.[0]?.message?.content;
+    const j = await res.json().catch((e) => { if (timedOut) throw new LlmError(UI.timeout, { split: true, noRetry: true }); return null; });
+    const fr = j?.choices?.[0]?.finish_reason, content = extractContent(j?.choices?.[0]?.message?.content);
     // Terpotong karena batas token: jangan dipakai. Batch dipecah (split) agar yang ngaco terisolasi; token yang terpakai tetap dihitung.
-    if (j?.choices?.[0]?.finish_reason === 'length') { capBoost = Math.min(3, capBoost * 1.5); throw new LlmError(UI.tooLong, { split: true, noRetry: true, usage: j.usage || null }); }
+    if (fr === 'length') { capBoost = Math.min(3, capBoost * 1.5); throw new LlmError(UI.tooLong, { split: true, noRetry: true, usage: j.usage || null }); }
     let text = content;
-    if (typeof text !== 'string') throw new LlmError(UI.badResp);
+    if (!text) throw new LlmError(UI.badResp, { split: true, noRetry: true, usage: j?.usage || null });
     // Model penalar (mis. MiniMax) menaruh proses berpikir di <think>…</think>; buang supaya balasan terbaca.
     text = text.replace(/<think(?:ing)?>[\s\S]*?<\/think(?:ing)?>/gi, '').trim();
-    if (!text) throw new LlmError(UI.badResp);
+    if (!text) throw new LlmError(UI.badResp, { split: true, noRetry: true, usage: j?.usage || null });
     return { text, usage: j.usage || null };
   } finally { clearTimeout(timer); signal?.removeEventListener('abort', onAbort); }
 }
@@ -2417,12 +2495,17 @@ export async function translateBatch(units, o, why = new Map()) {
   } catch (e) {
     if (e.fatal || e.name === 'AbortError') throw e;
     if (e.usage) o.onUsage?.(e.usage);
-    // Error karena isi batch (400/413/422): pecah dua untuk mengisolasi teks bermasalah secara paralel, dengan batas jumlah pecahan per batch.
-    if (e.split && units.length > 1 && (o.budget ??= { left: 12 }).left-- > 0) {
+    // Error karena isi batch (400/413/422, filter konten, atau respons kosong): pecah dua untuk mengisolasi teks bermasalah secara paralel.
+    if (e.split && units.length > 1 && (o.budget ??= { left: 16 }).left-- > 0) {
       const h2 = units.length >> 1;
       const rs = await Promise.all([translateBatch(units.slice(0, h2), o, why), translateBatch(units.slice(h2), o, why)]);
       for (const r of rs) { r.ok.forEach((v, k) => ok.set(k, v)); r.fail.forEach((v, k) => fail.set(k, v)); }
       return { ok, fail };
+    }
+    // Untuk unit tunggal yang terkena respons kosong/timeout sesaat, ulang sekali secara halus.
+    if (e.split && units.length === 1 && !o._retriedSingle && e.message === UI.badResp) {
+      await sleepSig(500, o.retry?.signal);
+      return translateBatch(units, { ...o, _retriedSingle: true }, why);
     }
     units.forEach((u) => fail.set(u.id, e.message)); return { ok, fail };
   }
@@ -2608,7 +2691,6 @@ export async function autoFillGlossary(project, entries, cfg, { chat = null, sig
   }
   return { added: rows.length, glossary: nextGlossary };
 }
-const isDialogUnit = (entries) => entries.some((e) => e.category === 'dialog' || e.category === 'scroll');
 export async function runTranslation(project, cfg, o = {}) {
   const { signal, onProgress = () => {}, base = 0 } = o, ids = o.ids ? new Set(o.ids) : null;
   const all = (await dbQuery('entries', 'projectId', project.id)).sort((a, b) => a.id - b.id);
@@ -3945,31 +4027,143 @@ async function viewEkspor() {
     btn.disabled = false;
   } }, 'Buat patch');
   const chatUrls = [], fixUrls = [], chatReasons = new Map();
-  const chatOut = h('div'), fixOut = h('div'), fixBox = h('div'), chatMsg = h('p', { class: 'mut' }), perPart = h('input', { type: 'number', value: '150', min: '10', max: '100000' }), perChars = h('input', { type: 'number', value: '6000', min: '1000', max: '1000000' });
-  const paste = h('textarea', { rows: '5', spellcheck: 'false', placeholder: 'Tempel balasan AI di sini…' });
+  let chatParts = [], curPartIdx = 0, activePart = null, zipAllUrl = '';
+  const copiedSet = new Set(), doneSet = new Set();
+  const savedPresetKey = CHAT_PRESETS[uiGet('chatPreset', '')] ? uiGet('chatPreset', '') : 'gemini';
+  const defPr = CHAT_PRESETS[savedPresetKey];
+  const chatOut = h('div'), quickBar = h('div'), fixOut = h('div'), fixBox = h('div'), resumeBox = h('div'), chatMsg = h('p', { class: 'mut' });
+  const perPart = h('input', { type: 'number', value: uiGet('chatPerPart', String(defPr.perPart)), min: '10', max: '100000' });
+  const perChars = h('input', { type: 'number', value: uiGet('chatPerChars', String(defPr.maxChars)), min: '1000', max: '1000000' });
+  const compactCb = h('input', { type: 'checkbox', ...(uiGet('chatCompact', '1') !== '0' ? { checked: '' } : {}), onchange: () => uiSet('chatCompact', compactCb.checked ? '1' : '0') });
+  const paste = h('textarea', { rows: '5', spellcheck: 'false', placeholder: 'Tempel balasan AI di sini (atau pakai tombol Tempel & Impor di atas)…' });
   const fmtIds = (a) => (a.length ? ` (id ${a.slice(0, 8).join(', ')}${a.length > 8 ? ', …' : ''})` : '');
+
+  const chatPresetBtns = {};
+  const paintChatPresets = (activeKey) => {
+    Object.entries(chatPresetBtns).forEach(([k, b]) => { b.className = k === activeKey ? 'pri' : ''; });
+  };
+  Object.entries(CHAT_PRESETS).forEach(([k, pr]) => {
+    chatPresetBtns[k] = h('button', { onclick: () => {
+      perPart.value = String(pr.perPart); perChars.value = String(pr.maxChars);
+      uiSet('chatPreset', k); uiSet('chatPerPart', perPart.value); uiSet('chatPerChars', perChars.value);
+      paintChatPresets(k);
+    } }, pr.label);
+  });
+  paintChatPresets(savedPresetKey);
+  perPart.addEventListener('change', () => uiSet('chatPerPart', perPart.value));
+  perChars.addEventListener('change', () => uiSet('chatPerChars', perChars.value));
+
+  const copyPart = async (pt, label) => {
+    try {
+      await navigator.clipboard.writeText(pt.text);
+      activePart = pt;
+      if (!pt.repair && !pt.resume) { copiedSet.add(pt.index); curPartIdx = pt.index - 1; }
+      chatMsg.className = 'mut';
+      chatMsg.textContent = `${label} (${pt.count} teks) disalin. Tempel ke chat AI, lalu tekan "Tempel & Impor".`;
+      paintQuickBar();
+      renderChatList();
+    } catch {
+      chatMsg.className = 'err';
+      chatMsg.textContent = 'Gagal menyalin otomatis (diblokir browser). Buka "Daftar semua bagian" lalu pakai tombol Unduh.';
+    }
+  };
+
   const renderParts = (parts, into, urls, tag) => {
     urls.forEach((u) => URL.revokeObjectURL(u)); urls.length = 0;
     into.replaceChildren(...parts.map((pt) => {
       const url = URL.createObjectURL(new Blob([pt.text], { type: 'text/plain;charset=utf-8' })); urls.push(url);
-      const label = `${pt.repair ? 'Perbaikan' : 'Bagian'} ${pt.index}`;
+      const label = `${pt.resume ? 'Lanjutan' : pt.repair ? 'Perbaikan' : 'Bagian'} ${pt.index}`;
       return h('div', { class: 'row' }, h('span', {}, `${label} dari ${pt.total} · ${pt.count} teks`),
-        h('button', { onclick: async () => { try { await navigator.clipboard.writeText(pt.text); chatMsg.className = 'mut'; chatMsg.textContent = `${label} disalin`; } catch { chatMsg.className = 'err'; chatMsg.textContent = 'Gagal menyalin. Pakai Unduh'; } } }, 'Salin'),
+        h('button', { onclick: () => copyPart(pt, label) }, 'Salin'),
         h('a', { class: 'file', href: url, download: `rpgtl-${p.id}-${tag}-${pt.index}.txt` }, 'Unduh'));
     }));
   };
+
+  const renderChatList = () => {
+    chatUrls.forEach((u) => URL.revokeObjectURL(u)); chatUrls.length = 0;
+    if (!chatParts.length) { chatOut.replaceChildren(); return; }
+    const rowsEl = chatParts.map((pt) => {
+      const url = URL.createObjectURL(new Blob([pt.text], { type: 'text/plain;charset=utf-8' })); chatUrls.push(url);
+      const stTxt = doneSet.has(pt.index) ? 'Selesai' : copiedSet.has(pt.index) ? 'Disalin' : 'Belum';
+      const label = `Bagian ${pt.index}${pt.kind ? ` (${pt.kind})` : ''}`;
+      return h('div', { class: 'row' },
+        h('span', {}, `${label} · ${pt.count} teks `, h('span', { class: `badge${doneSet.has(pt.index) ? ' ok' : ''}` }, stTxt)),
+        h('button', { class: 'sm', onclick: () => copyPart(pt, label) }, 'Salin'),
+        h('a', { class: 'file', href: url, download: `rpgtl-${p.id}-bagian-${String(pt.index).padStart(2, '0')}.txt` }, 'Unduh'));
+    });
+    const listFold = h('details', { class: 'fold-in' }, h('summary', {}, `Daftar semua bagian (${chatParts.length} bagian · ${doneSet.size} selesai)`), ...rowsEl);
+    chatOut.replaceChildren(listFold);
+  };
+
+  const paintQuickBar = () => {
+    if (!chatParts.length) { quickBar.replaceChildren(); return; }
+    // Cari bagian pertama yang belum selesai mulai dari curPartIdx
+    let nextIdx = chatParts.findIndex((pt, i) => i >= curPartIdx && !doneSet.has(pt.index));
+    if (nextIdx < 0) nextIdx = chatParts.findIndex((pt) => !doneSet.has(pt.index));
+    const allDone = nextIdx < 0;
+    const targetPt = allDone ? null : chatParts[nextIdx];
+    const nextLabel = targetPt ? `Bagian ${targetPt.index}/${targetPt.total}${targetPt.kind ? ` (${targetPt.kind})` : ''}` : '';
+    const dlAllBtn = h('button', { onclick: async (ev) => {
+      const b = ev.currentTarget; b.disabled = true;
+      try {
+        const enc = new TextEncoder();
+        const zBlob = await writeZip(chatParts.map((pt) => ({
+          name: `bagian-${String(pt.index).padStart(2, '0')}${pt.kind ? '-' + pt.kind.toLowerCase().replace(/[^a-z0-9]+/g, '') : ''}.txt`,
+          data: enc.encode(pt.text),
+        })));
+        if (zipAllUrl) URL.revokeObjectURL(zipAllUrl);
+        zipAllUrl = URL.createObjectURL(zBlob);
+        const a = h('a', { href: zipAllUrl, download: `rpgtl-${p.id}-chat-semua.zip` });
+        a.click();
+        chatMsg.className = 'mut'; chatMsg.textContent = `Semua ${chatParts.length} bagian diunduh dalam 1 file .zip.`;
+      } catch (e) { chatMsg.className = 'err'; chatMsg.textContent = e?.message || String(e); }
+      b.disabled = false;
+    } }, `Unduh semua (.zip)`);
+    quickBar.replaceChildren(
+      h('p', { class: 'mut' }, allDone
+        ? `Semua ${chatParts.length} bagian yang disiapkan sudah selesai! Tekan "Siapkan bagian" lagi bila masih ada sisa.`
+        : `Alur cepat: ${nextLabel} · ${targetPt.count} teks${targetPt.compact ? ' · hemat konteks' : ''} (${doneSet.size}/${chatParts.length} selesai)`),
+      h('div', { class: 'row' },
+        allDone ? '' : h('button', { class: 'pri', onclick: () => copyPart(targetPt, nextLabel) }, `Salin ${nextLabel}`),
+        h('button', { class: 'pri', onclick: async () => {
+          try {
+            const clip = await navigator.clipboard.readText();
+            if (!clip || !clip.trim()) { chatMsg.className = 'err'; chatMsg.textContent = 'Clipboard kosong. Salin balasan AI dulu lalu ketuk lagi.'; return; }
+            if (await doImport(clip)) paste.value = '';
+          } catch {
+            chatMsg.className = 'err'; chatMsg.textContent = 'Browser memblokir baca clipboard otomatis. Tempel manual di kotak Balasan AI lalu tekan Impor tempelan.';
+            paste.focus();
+          }
+        } }, 'Tempel & Impor')),
+      h('div', { class: 'row' }, dlAllBtn));
+  };
+
   const prepare = async () => {
-    fixOut.replaceChildren();
-    const cfg2 = await loadConfig();
-    // Pakai pilihan kategori dari tab Translate (kalau sudah dibuka); teks yang sudah selesai tidak terpengaruh.
+    fixOut.replaceChildren(); resumeBox.replaceChildren();
+    let cfg2 = await loadConfig();
     const allEntries = await dbQuery('entries', 'projectId', p.id); await skipKeyOnly(allEntries);
     const sel = catSel.pid === p.id && catSel.set ? catSel.set : null;
+    // Auto-isi nama karakter Latin ke glosarium agar konsisten di semua bagian chat
+    let autoGlossN = 0;
+    if (cfg2.autoGlossary !== false) {
+      try {
+        const ag = await autoFillGlossary(p, allEntries, cfg2, { latinOnly: true, save: true });
+        if (ag.added > 0) { autoGlossN = ag.added; cfg2 = { ...cfg2, glossary: ag.glossary }; }
+      } catch { /* abaikan */ }
+    }
     // Teks yang padanannya sudah ada di glosarium (persis) atau cache diisi langsung, tidak perlu dikirim ke AI.
     let pre = { texts: 0 }; try { pre = await chatPrefill(p, allEntries, cfg2, sel); } catch { /* lanjut tanpa pengisian otomatis */ }
-    const parts = buildChatParts(p, sel ? allEntries.filter((e) => !TODO.has(e.status) || sel.has(e.category)) : allEntries, cfg2, Number(perPart.value) || 150, Number(perChars.value) || 6000, { all: allEntries });
-    chatMsg.className = 'mut'; chatMsg.textContent = pre.texts ? `${pre.texts} teks diisi otomatis dari glosarium atau cache, tidak perlu dikirim ke AI` : '';
-    if (!parts.length) { chatOut.replaceChildren(h('p', { class: 'mut' }, todoBy.size && !catSel.set.size ? 'Pilih minimal satu kategori dulu.' : 'Tidak ada teks yang belum selesai.')); return; }
-    renderParts(parts, chatOut, chatUrls, 'bagian');
+    const parts = buildChatParts(p, sel ? allEntries.filter((e) => !TODO.has(e.status) || sel.has(e.category)) : allEntries, cfg2, Number(perPart.value) || 150, Number(perChars.value) || 6000, { all: allEntries, compact: compactCb.checked, splitUi: true });
+    chatParts = parts; curPartIdx = 0; activePart = null; copiedSet.clear(); doneSet.clear();
+    const notes = [];
+    if (autoGlossN) notes.push(`${autoGlossN} nama karakter otomatis masuk glosarium`);
+    if (pre.texts) notes.push(`${pre.texts} teks diisi otomatis dari glosarium/cache`);
+    chatMsg.className = 'mut';
+    chatMsg.textContent = parts.length
+      ? `${parts.length} bagian siap (${parts.reduce((a, b) => a + b.count, 0)} teks unik)${notes.length ? ' · ' + notes.join(' · ') : ''}. Ketuk "Salin Bagian 1" untuk mulai.`
+      : (todoBy.size && !catSel.set.size ? 'Pilih minimal satu kategori dulu.' : 'Tidak ada teks yang belum selesai.');
+    paintQuickBar();
+    renderChatList();
   };
   // Bagian perbaikan: hanya baris yang ditolak pada impor, disertai alasannya supaya AI tahu apa yang harus dibetulkan.
   const prepareFix = async () => {
@@ -3981,33 +4175,70 @@ async function viewEkspor() {
   };
   const doImport = async (txt) => {
     chatMsg.className = 'mut'; chatMsg.textContent = 'Membaca…';
+    resumeBox.replaceChildren();
     try {
       const cfg2 = await loadConfig();
       const es = await dbQuery('entries', 'projectId', p.id), { rows, ignored } = parseChatReply(txt, new Set(es.map((e) => e.id)));
-      if (!rows.length) { chatMsg.className = 'err'; chatMsg.textContent = 'Tidak ada baris berformat [id] terjemahan'; return false; }
+      if (!rows.length) { chatMsg.className = 'err'; chatMsg.textContent = 'Tidak ada baris berformat [id] terjemahan (atau tabel/JSON valid)'; return false; }
       const r = applyChatRows(es, rows, { tgt: p.tgt, glossary: parseGlossary(cfg2.glossary) });
       if (r.updates.length) await dbPutMany('entries', r.updates);
       let saved = 0; try { saved = await saveChatCache(p, cfg2, r.cache); } catch { /* cache gagal tidak menggagalkan impor */ }
       const byId = new Map(es.map((e) => [e.id, e])), upd = new Set(r.updates.map((u) => u.id)), updOrig = new Set(r.updates.map((u) => u.original));
       for (const id of [...chatReasons.keys()]) if (updOrig.has(byId.get(id)?.original)) chatReasons.delete(id);
       r.reasons.forEach((why, id) => chatReasons.set(id, why));
+      // Deteksi otomatis baris terlewat / terpotong dari bagian terakhir yang disalin
+      let missedIds = [];
+      if (activePart?.ids?.length) {
+        missedIds = activePart.ids.filter((id) => {
+          const e = byId.get(id);
+          return e && TODO.has(e.status) && !upd.has(id) && !r.reasons.has(id);
+        });
+        if (!missedIds.length && !activePart.repair && !activePart.resume) {
+          doneSet.add(activePart.index);
+          curPartIdx = activePart.index;
+          activePart = null;
+        }
+      }
       const left = new Set(es.filter((e) => TODO.has(e.status) && !upd.has(e.id)).map((e) => e.original)).size;
-      chatMsg.textContent = [`Baris terbaca: ${rows.length}`, `Teks diterjemahkan: ${r.texts} (${r.updates.length} entri)`, `Sisa belum diterjemahkan: ${left} teks`, `Kode game rusak atau hilang (ditolak): ${r.badToken.length}${fmtIds(r.badToken)}`,
-        `Masih ada kata Portugis/Spanyol atau huruf asing (ditolak): ${r.foreign.length}${fmtIds(r.foreign)}`, `Angka tidak sama dengan sumber (ditolak): ${r.badNum.length}${fmtIds(r.badNum)}`, `Panjang tidak wajar (ditolak): ${r.badLen.length}${fmtIds(r.badLen)}`,
+      chatMsg.textContent = [`Baris terbaca: ${rows.length}`, `Teks diterjemahkan: ${r.texts} (${r.updates.length} entri)`, `Sisa belum diterjemahkan: ${left} teks`,
+        ...(missedIds.length ? [`Terlewat / terpotong AI: ${missedIds.length} teks${fmtIds(missedIds)}`] : []),
+        `Kode game rusak atau hilang (ditolak): ${r.badToken.length}${fmtIds(r.badToken)}`,
+        `Masih ada kata asing atau huruf Jepang (ditolak): ${r.foreign.length}${fmtIds(r.foreign)}`, `Angka tidak sama dengan sumber (ditolak): ${r.badNum.length}${fmtIds(r.badNum)}`, `Panjang tidak wajar (ditolak): ${r.badLen.length}${fmtIds(r.badLen)}`,
         `Terjemahan kosong: ${r.empty.length}${fmtIds(r.empty)}`, `id tidak dikenal: ${r.unknown.length}${fmtIds(r.unknown)}`, `Duplikat diabaikan: ${r.dup}`, `Baris tanpa nomor di awal atau akhir diabaikan: ${ignored}`,
         ...(r.warnGloss.length ? [`Diterima, tapi istilah glosarium tidak terpakai: ${r.warnGloss.length}${fmtIds(r.warnGloss)} (cek di Review, filter Glosarium tidak dipakai)`] : []),
         ...(r.warnLang.length ? [`Diterima, tapi masih ada kata Inggris: ${r.warnLang.length}${fmtIds(r.warnLang)} (cek di Review, filter bahasa terjemahan)`] : []),
         ...(saved ? [`Disimpan ke cache: ${saved} teks`] : [])].join('\n');
+      if (missedIds.length) {
+        const resParts = buildChatParts(p, es, cfg2, Number(perPart.value) || 150, Number(perChars.value) || 6000, { all: es, only: new Set(missedIds), resume: true });
+        if (resParts.length) {
+          const rp = resParts[0];
+          const rUrl = URL.createObjectURL(new Blob([rp.text], { type: 'text/plain;charset=utf-8' })); fixUrls.push(rUrl);
+          resumeBox.replaceChildren(h('div', { class: 'row' },
+            h('button', { class: 'pri', onclick: () => copyPart(rp, `Lanjutan (${missedIds.length} teks terlewat)`) }, `Salin Prompt Lanjutkan (${missedIds.length} teks terlewat)`),
+            h('a', { class: 'file', href: rUrl, download: `rpgtl-${p.id}-lanjutkan.txt` }, 'Unduh')));
+        }
+      }
       fixBox.replaceChildren(chatReasons.size ? h('button', { onclick: prepareFix }, `Siapkan bagian perbaikan (${chatReasons.size} teks ditolak)`) : '');
+      paintQuickBar();
+      renderChatList();
       return r.updates.length > 0;
     } catch (e) { chatMsg.className = 'err'; chatMsg.textContent = e.message; return false; }
   };
   return [card(h('h2', {}, 'Ekspor'), h('p', { class: 'mut' }, `Siap diekspor: ${ready}\nBelum diterjemahkan (tetap asli): ${pend}\nError (tetap asli): ${err}`), btn), out,
-    fold('Terjemah lewat chat AI', h('p', { class: 'mut' }, 'Untuk menerjemahkan di aplikasi AI lain tanpa API. Teks yang belum selesai dipecah jadi bagian-bagian berisi instruksi, gaya, dan glosarium. Kirim satu bagian ke AI (tempel atau unggah file), lalu tempel balasannya di bawah. Pilih kategori yang mau dikirim di bawah (sama dengan pilihan di tab Translate). Bagian dihitung ulang dari teks yang belum selesai tiap kali kamu menyiapkannya. Teks yang sudah ada di glosarium atau cache diisi otomatis, dan tiap balasan diperiksa seperti di mode API (kode, angka, panjang). Baris yang ditolak bisa dikirim ulang lewat bagian perbaikan beserta alasannya.'),
-      chatCats, h('label', {}, 'Teks per bagian'), perPart, h('label', {}, 'Maks karakter per bagian'), perChars, h('button', { class: 'pri', onclick: prepare }, 'Siapkan bagian'), chatOut,
-      h('label', {}, 'Balasan AI'), paste,
+    fold('Terjemah lewat chat AI',
+      h('p', { class: 'mut' }, 'Mode cepat tanpa API: pilih preset platform AI, tekan Siapkan bagian, lalu gunakan alur 1-klik "Salin Bagian" & "Tempel & Impor". Teks UI/label otomatis digabung 2× lebih padat, Bagian 2+ ringkas untuk 1 ruang chat yang sama, dan baris yang terpotong AI terdeteksi otomatis.'),
+      chatCats,
+      h('label', {}, 'Preset platform AI'),
+      h('div', { class: 'row' }, ...Object.values(chatPresetBtns)),
+      h('label', { class: 'chk' }, compactCb, 'Mode hemat konteks (Bagian 2+ ringkas untuk 1 ruang chat yang sama)'),
+      h('details', { class: 'fold-in' }, h('summary', {}, 'Ukuran bagian manual'),
+        h('label', {}, 'Teks per bagian (UI/label otomatis 2×)'), perPart,
+        h('label', {}, 'Maks karakter per bagian'), perChars),
+      h('button', { class: 'pri', onclick: prepare }, 'Siapkan bagian'),
+      quickBar, chatMsg, resumeBox, fixBox, fixOut, chatOut,
+      h('label', {}, 'Balasan AI (tempel manual jika perlu)'), paste,
       h('div', { class: 'row' }, h('button', { class: 'pri', onclick: async () => { if (await doImport(paste.value)) paste.value = ''; } }, 'Impor tempelan'),
-        h('label', { class: 'file' }, 'Impor file (.txt)', h('input', { type: 'file', accept: '.txt,text/plain', multiple: '', onchange: async (ev) => { const fs = [...ev.target.files]; ev.target.value = ''; if (fs.length) await doImport((await Promise.all(fs.map((f) => f.text()))).join('\n')); } }))), chatMsg, fixBox, fixOut)];
+        h('label', { class: 'file' }, 'Impor file (.txt)', h('input', { type: 'file', accept: '.txt,text/plain', multiple: '', onchange: async (ev) => { const fs = [...ev.target.files]; ev.target.value = ''; if (fs.length) await doImport((await Promise.all(fs.map((f) => f.text()))).join('\n')); } }))))];
 }
 
 // ===== 6b. PENJELAJAH PENYIMPANAN (tampilan ala file manager untuk IndexedDB dan localStorage) =====
