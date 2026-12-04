@@ -89,10 +89,18 @@ export async function dbDeleteMany(store, keys) {
 /** Semua nilai yang key-nya diawali prefix (untuk origFiles: projectId + ':'). */
 export async function dbPrefix(store, prefix) { return wrap((await openDb()).transaction(store).objectStore(store).getAll(IDBKeyRange.bound(prefix, prefix + '\uffff'))); }
 export async function dbQuery(store, index, key) { return wrap((await openDb()).transaction(store).objectStore(store).index(index).getAll(key)); }
-/** SHA-256 hex (butuh HTTPS atau localhost). */
+/** Hash cepat sinkron 64-bit (FNV-1a ganda) untuk cache & indeks tanpa overhead WebCrypto. */
+export function fastHash(s) {
+  let h1 = 0x811c9dc5, h2 = 0x01000193;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193);
+    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b);
+  }
+  return (h1 >>> 0).toString(16).padStart(8, '0') + (h2 >>> 0).toString(16).padStart(8, '0');
+}
 export async function sha256(s) {
-  const b = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s));
-  return [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, '0')).join('');
+  return fastHash(s);
 }
 /** Hapus satu proyek beserta entries dan origFiles miliknya (cache dan data proyek lain tidak disentuh). */
 export async function deleteProject(id) {
@@ -158,8 +166,23 @@ export function detectMessagePlugins(text) {
   for (const m of String(text).matchAll(/"name"\s*:\s*"([^"]*)"\s*,\s*"status"\s*:\s*(true|false)/g)) if (m[2] === 'true' && MSG_PLUGIN.test(m[1])) out.push(m[1]);
   return out;
 }
-/** Config efektif: bila proyek memakai plugin message, batas baris manual dimatikan. */
-export const effCfg = (project, cfg) => (project?.msgPlugins?.length ? { ...cfg, wrapWidth: 0, wrapFace: 0, wrapBox: 0, wrapBoxFace: 0 } : cfg);
+/** Ukuran kotak dialog bawaan per engine RPG Maker (dipakai saat autoLayout aktif). */
+export const ENGINE_WRAP = {
+  'VX Ace': { wrapWidth: 42, wrapFace: 32, wrapRows: 4, wrapFontSize: 24, wrapBox: 490, wrapBoxFace: 370 },
+  MV:       { wrapWidth: 48, wrapFace: 38, wrapRows: 4, wrapFontSize: 28, wrapBox: 780, wrapBoxFace: 612 },
+  MZ:       { wrapWidth: 52, wrapFace: 42, wrapRows: 4, wrapFontSize: 26, wrapBox: 780, wrapBoxFace: 612 },
+};
+/** Sesuaikan lebar kotak teks otomatis mengikuti engine game (MV/MZ/VX Ace) bila autoLayout aktif. */
+export function engineCfg(project, cfg) {
+  if (!project || cfg?.autoLayout === false) return cfg;
+  const preset = ENGINE_WRAP[project.engine];
+  return preset ? { ...cfg, ...preset } : cfg;
+}
+/** Config efektif: terapkan ukuran engine otomatis; bila proyek memakai plugin message, batas baris manual dimatikan. */
+export const effCfg = (project, cfg) => {
+  const c = engineCfg(project, cfg);
+  return project?.msgPlugins?.length ? { ...c, wrapWidth: 0, wrapFace: 0, wrapBox: 0, wrapBoxFace: 0 } : c;
+};
 const JA = /[\u3040-\u30ff\u3400-\u9fff]/;
 const srcLabel = (s) => ({ auto: 'Otomatis (Jepang/Inggris)', all: 'Semua teks (bahasa apa pun)', ja: 'Jepang', en: 'Inggris' }[s] || s);
 /**
@@ -1671,7 +1694,7 @@ export async function importLangFiles(files, src = 'en', onProgress = () => {}) 
 }
 /** Impor folder/zip: simpan JSON asli dan entries ke IndexedDB. */
 const engine_isAce = (e) => e === 'VX Ace';
-export async function importProject(files, src = 'ja', onProgress = () => {}, { allow: allowText = '' } = {}) {
+export async function importProject(files, src = 'ja', onProgress = () => {}, { allow: allowText = 'param auto' } = {}) {
   const allow = parseAllow(allowText);
   onProgress('Membaca daftar file…', 0, 0);
   const { engine: eng, data, plugins, scripts } = await collectSources(files);
@@ -2018,10 +2041,16 @@ export async function saveChatCache(project, cfg, items) {
 }
 
 // ===== 5. TRANSLATE (batch, cache, retry, resume, klien LLM, biaya) =====
+export const SPEED_PRESETS = {
+  fast:     { label: 'Cepat',    desc: 'Batch besar, mode berpikir mati, tanpa perbaikan ulang (paling ngebut)', fast: true,  fixRounds: 0, maxBatch: 60, maxChars: 5500, targetChars: 4200, concPerKey: 8, minConc: 8 },
+  balanced: { label: 'Seimbang', desc: 'Batch sedang, 1× perbaikan glosarium & bahasa (cepat & rapi)',            fast: true,  fixRounds: 1, maxBatch: 40, maxChars: 4200, targetChars: 3000, concPerKey: 6, minConc: 6 },
+  careful:  { label: 'Teliti',   desc: 'Batch kecil, mode berpikir aktif, 2× perbaikan (akurasi maksimal)',     fast: false, fixRounds: 2, maxBatch: 22, maxChars: 2600, targetChars: 1800, concPerKey: 4, minConc: 4 },
+};
 export const DEFAULT_CONFIG = {
-  baseUrl: 'https://openrouter.ai/api/v1', apiKey: '', remember: false, model: 'google/gemini-2.5-flash',
-  temperature: 0.3, maxTokens: 0, batchSize: 30, maxChars: 4000, concurrency: 4, delay: 100, priceIn: 0, priceOut: 0,
-  fast: false, wrapWidth: 48, wrapFace: 38, wrapRows: 4, wrapPx: false, wrapFont: 'Arial', wrapFontSize: 28, wrapBox: 780, wrapBoxFace: 612, msgWrap: 'tag', labelMax: true, pluginAllow: '', glossary: '', style: DEFAULT_STYLE, charNotes: '', timeout: 120, extraBody: '', auto: true, fixRounds: 1,
+  baseUrl: 'https://openrouter.ai/api/v1', apiKey: '', remember: true, model: 'google/gemini-2.5-flash', fastModel: '',
+  speedPreset: 'fast', temperature: 0.3, maxTokens: 0, batchSize: 50, maxChars: 5500, concurrency: 8, delay: 0, priceIn: 0, priceOut: 0,
+  fast: true, wrapWidth: 48, wrapFace: 38, wrapRows: 4, wrapPx: false, wrapFont: 'Arial', wrapFontSize: 28, wrapBox: 780, wrapBoxFace: 612, msgWrap: 'tag', labelMax: true,
+  autoLayout: true, autoGlossary: true, pluginAllow: 'param auto', glossary: '', style: DEFAULT_STYLE, charNotes: '', timeout: 120, extraBody: '', auto: true, fixRounds: 0, v3Auto: true,
 };
 const LANG = { ja: 'Japanese', en: 'English', id: 'Indonesian', all: 'any language (each item may be Japanese, English, Indonesian, Korean, etc.; if an item is already entirely clean Indonesian, return it unchanged; if it mixes Indonesian with other languages or has typos, rewrite it as clean Indonesian)', auto: 'Japanese or English (each item may be in either language; if an item is already entirely clean Indonesian, return it unchanged; if it mixes Indonesian with other languages or has typos, rewrite it as clean Indonesian)' };
 /** Hasil terjemahan yang masih memuat huruf Jepang/Mandarin, Cyrillic, Arab, atau Hangul: tanda terjemahan setengah jalan atau ngaco. */
@@ -2115,7 +2144,20 @@ export class LlmError extends Error {
 /** Baca pengaturan. Bila "ingat key" mati, key hanya ada di memori tab ini. */
 export async function loadConfig() {
   const r = await dbGet('settings', 'config');
-  const c = { ...DEFAULT_CONFIG, ...(r?.value || {}) };
+  const saved = r?.value || null;
+  const c = { ...DEFAULT_CONFIG, ...(saved || {}) };
+  if (saved && !saved.v3Auto) {
+    c.speedPreset = saved.speedPreset || 'fast';
+    c.autoLayout = saved.autoLayout !== false;
+    c.autoGlossary = saved.autoGlossary !== false;
+    if (!String(saved.pluginAllow || '').trim()) c.pluginAllow = 'param auto';
+    if (c.auto !== false) {
+      const pr = SPEED_PRESETS[c.speedPreset] || SPEED_PRESETS.fast;
+      c.fast = pr.fast;
+      c.fixRounds = pr.fixRounds;
+    }
+    c.v3Auto = true;
+  }
   if (!c.remember) c.apiKey = memKey;
   return c;
 }
@@ -2137,12 +2179,23 @@ export function parseRetryAfter(v) {
 }
 // Pengali batas token otomatis: naik sendiri kalau model penalar kehabisan token saat berpikir (dipakai ulang sampai halaman dimuat ulang).
 let capBoost = 1;
+let keyIdx = 0;
+export function listApiKeys(raw) {
+  return String(raw || '').split(/[\n,;]+/).map((k) => k.trim()).filter(Boolean);
+}
+function pickApiKey(raw) {
+  const keys = listApiKeys(raw);
+  if (!keys.length) return '';
+  return keys[keyIdx++ % keys.length];
+}
 // Model penalar di provider selain OpenRouter: kirim reasoning_effort rendah otomatis supaya tidak berpikir panjang.
 // Dilewati bila Body tambahan sudah mengatur reasoning/reasoning_effort. Bila provider menolak field-nya, dimatikan sampai halaman dimuat ulang.
 let noEffort = false;
+let noStreamOpts = false;
 const REASONER = /gpt-oss|(^|[\/:_-])o[134](-|$)|deepseek-?r1|qwq|magistral|reasoner/i;
-export async function llmChat(cfg, messages, signal, fetchFn = fetch) {
-  if (!cfg.apiKey) throw new LlmError(UI.noKey, { fatal: true });
+export async function llmChat(cfg, messages, signal, fetchFn = fetch, onLine = null) {
+  const activeKey = pickApiKey(cfg.apiKey);
+  if (!activeKey) throw new LlmError(UI.noKey, { fatal: true });
   if (!urlOk(cfg.baseUrl)) throw new LlmError(UI.urlBad, { fatal: true });
   let extra = {};
   if (String(cfg.extraBody || '').trim()) {
@@ -2150,13 +2203,16 @@ export async function llmChat(cfg, messages, signal, fetchFn = fetch) {
     catch { throw new LlmError('Body tambahan di Pengaturan bukan objek JSON yang valid', { fatal: true }); }
     delete extra.model; delete extra.messages;
   }
+  const activeModel = cfg.model;
   // Batas token keluar: mencegah model penalar berpikir/mengulang tanpa henti (dan tagihan membengkak).
   // Otomatis dari panjang pesan pengguna (teks batch) ditambah ruang berpikir; diisi manual lewat pengaturan atau Body tambahan.
   const lastLen = String(messages[messages.length - 1]?.content || '').length;
-  const autoCap = Math.min(16000, Math.round(Math.max(6000, Math.ceil(lastLen / 1.5) + 4000) * capBoost));
+  const autoCap = Math.min(32000, Math.round(Math.max(8000, Math.ceil(lastLen / 1.2) + 4000) * capBoost));
   const capTok = Number(cfg.maxTokens) > 0 ? Math.round(Number(cfg.maxTokens)) : autoCap;
   const capFromExtra = 'max_tokens' in extra || 'max_completion_tokens' in extra;
-  const sendEffort = !noEffort && REASONER.test(String(cfg.model || '')) && !/(^|\.)openrouter\.ai$/.test(new URL(cfg.baseUrl).hostname) && !('reasoning_effort' in extra) && !('reasoning' in extra);
+  const sendEffort = !noEffort && REASONER.test(String(activeModel || '')) && !/(^|\.)openrouter\.ai$/.test(new URL(cfg.baseUrl).hostname) && !('reasoning_effort' in extra) && !('reasoning' in extra);
+  const wantStream = typeof onLine === 'function' && fetchFn === fetch && !('stream' in extra);
+  const sendStreamOpts = wantStream && !noStreamOpts && !('stream_options' in extra);
   // Batas waktu per request; pembatalan dari pengguna tetap diteruskan.
   const ctl = new AbortController(); let timedOut = false;
   const onAbort = () => ctl.abort();
@@ -2166,8 +2222,8 @@ export async function llmChat(cfg, messages, signal, fetchFn = fetch) {
     let res;
     try {
       res = await fetchFn(cfg.baseUrl.replace(/\/+$/, '') + '/chat/completions', {
-        method: 'POST', signal: ctl.signal, headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + cfg.apiKey },
-        body: JSON.stringify({ model: cfg.model, temperature: cfg.temperature, messages, ...(capFromExtra ? {} : { max_tokens: capTok }), ...(cfg.fast && /(^|\.)openrouter\.ai$/.test(new URL(cfg.baseUrl).hostname) ? { reasoning: { enabled: false } } : {}), ...(sendEffort ? { reasoning_effort: 'low' } : {}), ...extra }),
+        method: 'POST', signal: ctl.signal, headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + activeKey },
+        body: JSON.stringify({ model: activeModel, temperature: cfg.temperature, messages, ...(wantStream ? { stream: true, ...(sendStreamOpts ? { stream_options: { include_usage: true } } : {}) } : {}), ...(capFromExtra ? {} : { max_tokens: capTok }), ...(cfg.fast && /(^|\.)openrouter\.ai$/.test(new URL(cfg.baseUrl).hostname) ? { reasoning: { enabled: false } } : {}), ...(sendEffort ? { reasoning_effort: 'low' } : {}), ...extra }),
       });
     } catch (e) {
       if (e.name === 'AbortError') { if (timedOut) throw new LlmError(UI.timeout, { split: true, noRetry: true }); throw e; }
@@ -2179,18 +2235,77 @@ export async function llmChat(cfg, messages, signal, fetchFn = fetch) {
       if (s === 402) throw new LlmError(UI.credit, { status: s, fatal: true });
       let d = ''; try { d = (await res.json())?.error?.message || ''; } catch { /* abaikan */ }
       if (sendEffort && s === 400 && /reasoning|effort/i.test(d)) { noEffort = true; throw new LlmError('Provider tidak menerima reasoning_effort; diulang tanpa field itu', { status: s, retryAfter: 0 }); }
+      if (sendStreamOpts && s === 400 && /stream_options/i.test(d)) { noStreamOpts = true; throw new LlmError('Provider tidak menerima stream_options; diulang tanpa field itu', { status: s, retryAfter: 0 }); }
       // 400/413/422: biasanya satu teks bermasalah (filter konten, terlalu panjang). Batch dipecah untuk mencari yang bermasalah.
       // Pesan soal model/key/kuota tetap fatal agar tidak memboroskan request.
       const split = ([400, 413, 422].includes(s) && !/model|api.?key|auth|credit|quota|billing|permission/i.test(d)) || [408, 504, 524].includes(s); // 408/504/524: request terlalu lama (provider memutus); batch dipecah, bukan diulang utuh
       const fatal = s !== 429 && s < 500 && !split;
       throw new LlmError(`Provider menolak permintaan (${s}). ${d || (fatal ? 'Periksa model di Pengaturan' : 'Coba lagi nanti')}`.trim(), { status: s, fatal, retryAfter, split, noRetry: split });
     }
+    const ct = res.headers?.get?.('content-type') || '';
+    if (wantStream && res.body && /text\/event-stream/i.test(ct)) {
+      const reader = res.body.getReader(), dec = new TextDecoder();
+      const nlRe = new RegExp(`\\s*${NL}\\s*`, 'g');
+      let sseBuf = '', full = '', lineBuf = '', usage = null, finishReason = null, inThink = false;
+      const emitLine = (raw) => {
+        const rawLine = raw.trim();
+        if (!rawLine || /^```/.test(rawLine)) return;
+        const m = rawLine.match(/^(?:(?:[-*•]|\d+[.)])\s*)?\[(\d+)(?:\|[^\]]*)?\]\s*(.*)$/);
+        if (m) onLine(Number(m[1]), m[2].replace(nlRe, '\n'));
+      };
+      const emitReadyLines = (flush = false) => {
+        let nlIdx;
+        while ((nlIdx = lineBuf.indexOf('\n')) >= 0) {
+          emitLine(lineBuf.slice(0, nlIdx));
+          lineBuf = lineBuf.slice(nlIdx + 1);
+        }
+        if (flush && lineBuf.trim()) { emitLine(lineBuf); lineBuf = ''; }
+      };
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          sseBuf += dec.decode(value, { stream: true });
+          let idx;
+          while ((idx = sseBuf.indexOf('\n')) >= 0) {
+            const line = sseBuf.slice(0, idx).trim();
+            sseBuf = sseBuf.slice(idx + 1);
+            if (!line.startsWith('data:')) continue;
+            const payload = line.slice(5).trim();
+            if (payload === '[DONE]') continue;
+            let chunk; try { chunk = JSON.parse(payload); } catch { continue; }
+            if (chunk.usage) usage = chunk.usage;
+            const ch = chunk.choices?.[0];
+            if (ch?.finish_reason) finishReason = ch.finish_reason;
+            const delta = ch?.delta?.content;
+            if (typeof delta === 'string' && delta) {
+              full += delta;
+              lineBuf += delta;
+              if (lineBuf.includes('<think')) inThink = true;
+              if (inThink) {
+                const endThink = lineBuf.search(/<\/think(?:ing)?>/i);
+                if (endThink >= 0) { lineBuf = lineBuf.slice(lineBuf.indexOf('>', endThink) + 1); inThink = false; }
+              }
+              if (!inThink) emitReadyLines(false);
+            }
+          }
+        }
+      } catch (e) {
+        if (e.name === 'AbortError' && timedOut) throw new LlmError(UI.timeout, { split: true, noRetry: true, usage });
+        throw e;
+      }
+      if (!inThink) emitReadyLines(true);
+      if (finishReason === 'length') { capBoost = Math.min(3, capBoost * 1.5); throw new LlmError(UI.tooLong, { split: true, noRetry: true, usage }); }
+      const text = full.replace(/<think(?:ing)?>[\s\S]*?<\/think(?:ing)?>/gi, '').trim();
+      if (!text) throw new LlmError(UI.badResp);
+      return { text, usage };
+    }
     const j = await res.json().catch((e) => { if (timedOut) throw new LlmError(UI.timeout); return null; }), content = j?.choices?.[0]?.message?.content;
     // Terpotong karena batas token: jangan dipakai. Batch dipecah (split) agar yang ngaco terisolasi; token yang terpakai tetap dihitung.
-    if (j?.choices?.[0]?.finish_reason === 'length') { capBoost = Math.min(2, capBoost * 1.5); throw new LlmError(UI.tooLong, { split: true, noRetry: true, usage: j.usage || null }); }
+    if (j?.choices?.[0]?.finish_reason === 'length') { capBoost = Math.min(3, capBoost * 1.5); throw new LlmError(UI.tooLong, { split: true, noRetry: true, usage: j.usage || null }); }
     let text = content;
     if (typeof text !== 'string') throw new LlmError(UI.badResp);
-    // Model penalar (mis. MiniMax) menaruh proses berpikir di <think>…</think>; buang supaya JSON balasan terbaca.
+    // Model penalar (mis. MiniMax) menaruh proses berpikir di <think>…</think>; buang supaya balasan terbaca.
     text = text.replace(/<think(?:ing)?>[\s\S]*?<\/think(?:ing)?>/gi, '').trim();
     if (!text) throw new LlmError(UI.badResp);
     return { text, usage: j.usage || null };
@@ -2216,7 +2331,7 @@ export function parseJsonLoose(s) {
   }
   return null;
 }
-// Terima array [{id,text}] (format lama) atau objek ringkas {"id":"teks"} (format baru, output lebih pendek).
+// Terima baris ringkas "[id] teks", array [{id,text}] (format lama), atau objek JSON {"id":"teks"}.
 const toArray = (p) => {
   if (Array.isArray(p)) return p;
   if (!p || typeof p !== 'object') return null;
@@ -2225,28 +2340,62 @@ const toArray = (p) => {
   const m = Object.entries(p).filter(([k, v]) => /^\d+$/.test(k) && typeof v === 'string').map(([k, v]) => ({ id: Number(k), text: v }));
   return m.length ? m : null;
 };
-/** Susun pesan untuk LLM. units: [{id, text, speaker?}], context: array string. */
-export function buildMessages({ src, tgt, units, context = [], style = '' }) {
+function parseResponseItems(rawText, validIds = null) {
+  const lineParsed = parseChatReply(rawText, validIds);
+  if (lineParsed.rows.length) {
+    const nlRe = new RegExp(`\\s*${NL}\\s*`, 'g');
+    return lineParsed.rows.map((r) => ({ id: r.id, text: r.text.replace(nlRe, '\n') }));
+  }
+  return toArray(parseJsonLoose(rawText));
+}
+/** Susun pesan untuk LLM dengan awalan statis (Prompt Caching) dan format baris ringkas [id] teks. */
+export function buildMessages({ src, tgt, units, context = [], style = '', glossary = '', charNotes = '' }) {
+  const glList = Array.isArray(glossary) ? glossary : parseGlossary(glossary);
+  const cnList = Array.isArray(charNotes) ? charNotes : parseNotes(charNotes);
+  const cns = new Map(cnList);
+  if (!cns.size) units.forEach((u) => (u.notes || []).forEach(([a, b]) => cns.set(a, b)));
+  const terms = new Map(glList);
+  if (!terms.size) units.forEach((u) => (u.terms || []).forEach(([a, b]) => terms.set(a, b)));
+
+  // Bagian awal system prompt dibuat statis untuk seluruh proyek agar memicu KV/Prompt Caching di provider
+  const styleBlock = style.trim() ? `\n\n# STYLE GUIDE\n${style.trim().replace(/\s+/g, ' ')}` : '';
+  const cnBlock = cns.size ? `\n\n# CHARACTER NOTES\n${[...cns].map(([name, note]) => `${name}: ${note}`).join('\n')}` : '';
+  const glBlock = terms.size ? `\n\n# GLOSSARY (use exact target terms)\n${[...terms].map(([from, to]) => `${from} = ${to}`).join('\n')}` : '';
+
   const system = `You translate RPG game text from ${LANG[src]} to ${LANG[tgt]}.
 Rules:
+- Output format (STRICT): Reply ONLY with translated lines in the exact format: [id] translation
+- Copy the numeric id inside brackets verbatim. Output one line per input item, in order. Never skip, merge, reorder, or add commentary/markdown fences.
 - Keep every ⟦n⟧ token exactly as given: same count, same form. Never translate, add, or remove them.
 - Never translate or alter anything that looks like code: function names and keywords (if, en, else, true, false, nil), variable names (s[12], v[3], $gameVariables), file names, or key=value strings. "if" must never become "jika"/"if"-equivalents. Copy them verbatim. For labels like "bait:⟦0⟧", translate only the label word and keep the token.
 - A ⟦n⟧ token stands for one game code (color, name, variable, icon, function call). Treat it as an opaque word: keep it attached to the same neighbouring word as in the source ("⟦0⟧Potion" -> "⟦0⟧Ramuan", no added space or punctuation), never split, merge, or replace it.
 - Never write game codes yourself: no backslash codes (\\C[2], \\V[1], \\N[1]), no <tags>, no %1 placeholders unless they appear as ⟦n⟧ tokens in the source. If the source has none, the translation has none.
 - If an item is only code, a number, a variable/file/switch name, or key=value pairs, copy it unchanged. Do not fix, normalise, or reformat code: keep brackets, parentheses, operators, digits, and letter case exactly. Never translate identifiers (CamelCase, snake_case, ALL_CAPS).
-- Keep line breaks as line breaks and keep the same number of lines when possible.
-- Translate every word into ${LANG[tgt]}. Never leave Japanese, Chinese, or Korean characters in the translation and never mix source-language words into the sentence; romanize a name if you must keep it. Reply only in ${LANG[tgt]}.\n- Slang, crude, and adult terms in the source must also be translated, using their natural equivalents in ${LANG[tgt]}. Never leave them in the source language and never skip, censor, or summarise a line.\n- HARD RULE: the output language is ${LANG[tgt]} and nothing else. Never answer in French, Spanish, Portuguese, German, Italian or any other language, even for very short lines, quotes, or lines that look already translated. Do not copy the language of a neighbouring line.\n- The source may already be machine-translated, half-translated, or contain stray words from other languages (e.g. Portuguese "mesmo", "você", Spanish "gracias", "pero") or typos. Fix all of them: the result must be clean, correctly spelled ${LANG[tgt]} with no leftover foreign words.\n- Translate as natural game dialogue. Keep names consistent. Keep short UI terms short.
-- If an item has "glossary", every term listed there must appear in that item's translation exactly as its "to" value, in the same wording every time (never a synonym or a different word for the same term).
-- If an item has "similar" ({from, to}), it is almost identical to a line already translated: reuse the same wording as "to" and change only what differs (numbers, names). Numbers in your translation must be exactly the numbers in the current item's text, never copied from "to". Keep the same vocabulary.
-- If an item has "note", follow it.${style.trim() ? `\n- Style guide for all text: ${style.trim().replace(/\s+/g, ' ')}` : ''}
-- If "character_notes" is given, follow each note for lines spoken by that speaker; it overrides the general style guide.
-- If an item has max_chars_per_line and max_lines, the translation must fit: break lines with \\n, never exceed max_chars_per_line characters per line (not counting ⟦n⟧ tokens) or max_lines lines. Indonesian and English run longer than Japanese, so shorten the wording when needed and keep the meaning.
-- If an item has max_chars, it is a short label (menu entry, name, term, or choice): the translation must be one line of at most max_chars characters (not counting ⟦n⟧ tokens), with no line breaks. Prefer a shorter synonym or a common abbreviation over a long phrase, and keep the meaning.
-- "context" holds earlier lines for reference only. Do not translate or return them.
-- Reply with one JSON object only, no code fence, no commentary: {"0":"translation","1":"translation"}. One key per item, using the item's id.`;
-  const cns = new Map(); units.forEach((u) => (u.notes || []).forEach(([a, b]) => cns.set(a, b)));
-  const user = JSON.stringify({ context, ...(cns.size ? { character_notes: [...cns].map(([name, note]) => ({ name, note })) } : {}), items: units.map((u) => ({ id: u.id, ...(u.speaker ? { speaker: u.speaker } : {}), ...(u.terms?.length ? { glossary: u.terms.map(([from, to]) => ({ from, to })) } : {}), ...(u.ref ? { similar: u.ref } : {}), ...(u.hint ? { note: u.hint } : {}), ...(u.limit ? { max_chars_per_line: u.limit.line, max_lines: u.limit.lines } : {}), ...(u.maxChars ? { max_chars: u.maxChars } : {}), text: u.text })) });
-  return [{ role: 'system', content: system }, { role: 'user', content: user }];
+- The symbol ${NL} represents a line break inside a single entry. Keep ${NL} in natural positions instead of raw newlines so each entry stays on a single [id] line.
+- Translate every word into ${LANG[tgt]}. Never leave Japanese, Chinese, or Korean characters in the translation and never mix source-language words into the sentence; romanize a name if you must keep it. Reply only in ${LANG[tgt]}.
+- Slang, crude, and adult terms in the source must also be translated, using their natural equivalents in ${LANG[tgt]}. Never leave them in the source language and never skip, censor, or summarise a line.
+- HARD RULE: the output language is ${LANG[tgt]} and nothing else. Never answer in French, Spanish, Portuguese, German, Italian or any other language, even for very short lines, quotes, or lines that look already translated. Do not copy the language of a neighbouring line.
+- The source may already be machine-translated, half-translated, or contain stray words from other languages (e.g. Portuguese "mesmo", "você", Spanish "gracias", "pero") or typos. Fix all of them: the result must be clean, correctly spelled ${LANG[tgt]} with no leftover foreign words.
+- Translate as natural game dialogue. Keep names consistent. Keep short UI terms short.
+- Metadata after "|" inside brackets (speaker, max limits, note, similar reference) is context only; do NOT include it in your reply.
+- If a line has max N chars/line, M lines, break lines with ${NL} and stay within N chars per line (excluding ⟦n⟧ tokens) and M lines. If max N chars, keep it a single line without ${NL} within N chars.
+- Follow the glossary, character notes, and style guide below strictly.${styleBlock}${cnBlock}${glBlock}`;
+
+  const itemLines = units.map((u) => {
+    const metaParts = [];
+    if (u.speaker) metaParts.push(plainName(u.speaker));
+    const lim = limitTag(u);
+    if (lim) metaParts.push(lim);
+    if (u.ref) metaParts.push(`similar:"${oneLine(u.ref.from)}"=>"${oneLine(u.ref.to)}"`);
+    if (u.hint) metaParts.push(`note:${oneLine(u.hint)}`);
+    const meta = metaParts.length ? '|' + metaParts.join('|') : '';
+    return `[${u.id}${meta}] ${oneLine(u.text)}`;
+  });
+
+  const userParts = [];
+  if (context?.length) userParts.push(`# CONTEXT (reference only, do not translate)\n${context.map((c) => oneLine(c)).join('\n')}`);
+  userParts.push(`# ITEMS\n${itemLines.join('\n')}`);
+  return [{ role: 'system', content: system }, { role: 'user', content: userParts.join('\n\n') }];
 }
 /**
  * Terjemahkan satu batch. Respons tidak valid atau sebagian: unit yang kurang diulang (bisect).
@@ -2256,10 +2405,15 @@ Rules:
  */
 export async function translateBatch(units, o, why = new Map()) {
   const ok = new Map(), fail = new Map(), ids = new Set(units.map((u) => u.id));
+  const streamLine = o.onStreamLine ? (id, rawTxt) => {
+    if (!ids.has(id) || ok.has(id)) return;
+    const txt = fixKana(rawTxt), bad = o.check?.(id, txt) || '';
+    if (!bad) { ok.set(id, txt); if (o.keep && !o.keep.has(id)) o.keep.set(id, txt); o.onStreamLine(id, txt); }
+  } : null;
   let arr;
   try {
-    const r = await withRetry(() => o.chat(buildMessages({ src: o.src, tgt: o.tgt, units, context: o.context, style: o.style })), o.retry);
-    o.onUsage?.(r.usage); arr = toArray(parseJsonLoose(r.text));
+    const r = await withRetry(() => o.chat(buildMessages({ src: o.src, tgt: o.tgt, units, context: o.context, style: o.style, glossary: o.glossary, charNotes: o.charNotes }), streamLine), o.retry);
+    o.onUsage?.(r.usage); arr = parseResponseItems(r.text, ids);
   } catch (e) {
     if (e.fatal || e.name === 'AbortError') throw e;
     if (e.usage) o.onUsage?.(e.usage);
@@ -2390,10 +2544,12 @@ export function autoTune(todo, cfg) {
   const seen = new Set(); let chars = 0;
   for (const e of todo) { if (seen.has(e.original)) continue; seen.add(e.original); chars += maskText(e.original).text.length; }
   const avg = seen.size ? chars / seen.size : 50;
-  const concurrency = Math.min(12, Math.max(6, Number(cfg.concurrency) || 6));
-  const baseBatch = Math.max(8, Math.min(25, Math.floor(1800 / (avg + 20))));
+  const pr = SPEED_PRESETS[cfg.speedPreset] || SPEED_PRESETS.fast;
+  const keyCount = Math.max(1, listApiKeys(cfg.apiKey).length);
+  const concurrency = Math.min(36, Math.max(pr.minConc, pr.concPerKey * keyCount));
+  const baseBatch = Math.max(8, Math.min(pr.maxBatch, Math.floor(pr.targetChars / (avg + 15))));
   const batchSize = seen.size ? Math.max(5, Math.min(baseBatch, Math.ceil(seen.size / concurrency))) : baseBatch;
-  return { ...cfg, batchSize, maxChars: 2500, concurrency, delay: 0 };
+  return { ...cfg, batchSize, maxChars: pr.maxChars, concurrency, delay: 0, fast: pr.fast, fixRounds: pr.fixRounds, keyCount };
 }
 /** Perkiraan kasar token dan biaya untuk entri yang belum selesai (belum menghitung cache). */
 export function estimateCost(entries, cfg0, src = 'ja') {
@@ -2417,14 +2573,72 @@ export function estimateCost(entries, cfg0, src = 'ja') {
  * @param {{signal?:AbortSignal, onProgress?:Function, chat?:Function}} o chat(messages, signal) bisa diganti untuk tes
  * @returns {Promise<{done:number, error:number, cached:number, tokensIn:number, tokensOut:number, stopped:boolean}>}
  */
+/** Deteksi otomatis nama pembicara, judul dialog, & aktor lalu tambahkan ke glosarium. Nama Jepang diromajisasi lewat LLM bila tersedia. */
+export async function autoFillGlossary(project, entries, cfg, { chat = null, signal = null, onProgress = () => {}, save = true, latinOnly = false } = {}) {
+  const gl0 = parseGlossary(cfg.glossary);
+  const fromBox = speakerNames(entries, gl0);
+  const fromText = dialogHeadNames(entries, gl0, fromBox);
+  const fromActor = actorNames(entries, gl0, [...fromBox, ...fromText]);
+  const names = [...fromBox, ...fromText, ...fromActor];
+  if (!names.length) return { added: 0, glossary: cfg.glossary || '' };
+  const map = new Map(names.filter((n) => !NAME_CJK.test(n)).map((n) => [n, n]));
+  const jp = latinOnly ? [] : names.filter((n) => NAME_CJK.test(n));
+  if (jp.length && (chat || (pickApiKey(cfg.apiKey) && urlOk(cfg.baseUrl)))) {
+    const call = chat || ((msgs, sig) => llmChat(cfg, msgs, sig));
+    try {
+      for (let i = 0; i < jp.length; i += 40) {
+        if (signal?.aborted) break;
+        const part = jp.slice(i, i + 40);
+        onProgress(`Mengisi glosarium nama karakter (${Math.min(i + 40, jp.length)}/${jp.length})…`);
+        const units = part.map((t, j) => ({ id: j, text: t, hint: 'Character name: write it in Latin letters (romaji), e.g. 田中 -> Tanaka. Do not translate the meaning. Reply with the name only.' }));
+        const r = await call(buildMessages({ src: 'ja', tgt: 'id', units, context: [] }), signal);
+        (parseResponseItems(r.text) || []).forEach((x) => {
+          const s = part[Number(x?.id)], t = String(x?.text ?? '').trim();
+          if (s && t && !NAME_CJK.test(t) && !/[=\n]/.test(t)) map.set(s, t);
+        });
+      }
+    } catch { /* biarkan lanjut dengan nama yang berhasil terdeteksi */ }
+  }
+  const rows = names.filter((n) => map.get(n)).map((n) => `${n} = ${map.get(n)}`);
+  if (!rows.length) return { added: 0, glossary: cfg.glossary || '' };
+  const cur = String(cfg.glossary || '').replace(/\s+$/, '');
+  const nextGlossary = (cur ? cur + '\n\n' : '') + `# Nama karakter otomatis (${project.id})\n` + rows.join('\n') + '\n';
+  if (save) {
+    try { await saveConfig({ ...cfg, glossary: nextGlossary }); } catch { /* abaikan di mode tes */ }
+  }
+  return { added: rows.length, glossary: nextGlossary };
+}
+const isDialogUnit = (entries) => entries.some((e) => e.category === 'dialog' || e.category === 'scroll');
 export async function runTranslation(project, cfg, o = {}) {
-  const { signal, onProgress = () => {}, base = 0 } = o, ids = o.ids ? new Set(o.ids) : null, chat = o.chat || ((m, s) => llmChat(cfg, m, s));
+  const { signal, onProgress = () => {}, base = 0 } = o, ids = o.ids ? new Set(o.ids) : null;
   const all = (await dbQuery('entries', 'projectId', project.id)).sort((a, b) => a.id - b.id);
   await skipKeyOnly(all);
   const cats = Array.isArray(o.cats) ? new Set(o.cats) : null; // null = semua kategori
   const pos = new Map(all.map((e, i) => [e.id, i])), todo = all.filter((e) => TODO.has(e.status) && (!cats || cats.has(e.category)) && (!ids || ids.has(e.id)));
   const stat = { done: 0, error: 0, cached: 0, tokensIn: 0, tokensOut: 0, stopped: false, expOut: 0, nb: 0 };
   const auto = cfg.auto !== false, eff = auto ? autoTune(todo, cfg) : cfg;
+  let runCfg = auto ? { ...cfg, fast: eff.fast, fixRounds: eff.fixRounds } : { ...cfg };
+  let fastCfg = String(runCfg.fastModel || '').trim() ? { ...runCfg, model: String(runCfg.fastModel).trim() } : runCfg;
+  // Auto-isi glosarium nama karakter sekali per proyek sebelum batch pertama dikirim
+  if (runCfg.autoGlossary !== false && !project.autoGlossDone && !o.chat && todo.length) {
+    onProgress(base, todo.length + base, 'Mendeteksi nama karakter untuk glosarium otomatis…');
+    const ag = await autoFillGlossary(project, all, fastCfg, {
+      signal,
+      onProgress: (txt) => onProgress(base, todo.length + base, txt),
+      save: false,
+    });
+    if (ag.added > 0) {
+      runCfg = { ...runCfg, glossary: ag.glossary };
+      fastCfg = String(runCfg.fastModel || '').trim() ? { ...runCfg, model: String(runCfg.fastModel).trim() } : runCfg;
+      try { await saveConfig({ ...cfg, glossary: ag.glossary }); } catch { /* abaikan */ }
+    }
+    if (!signal?.aborted) {
+      project.autoGlossDone = true;
+      try { await dbPut('projects', project); } catch { /* abaikan */ }
+    }
+  }
+  const chatMain = o.chat || ((m, s, onLine) => llmChat(runCfg, m, s, fetch, onLine));
+  const chatFast = o.chat || ((m, s, onLine) => llmChat(fastCfg, m, s, fetch, onLine));
   // Jumlah batch yang berjalan bersamaan: mulai di batas konkurensi, turun saat 429, naik tiap 2 batch lancar.
   const lim = { cur: eff.concurrency, max: eff.concurrency, active: 0, okRun: 0 };
   let n = 0, phase = ''; const tick = (t) => onProgress(n + base, todo.length + base, (stat.tokensIn ? `${t} · token masuk ${stat.tokensIn}, keluar ${stat.tokensOut}` : t) + (stat.nb >= 3 && stat.tokensOut > stat.expOut * 2.5 ? ' · Token keluar jauh di atas wajar: model memakai mode berpikir. Batas token otomatis menahan lonjakan; atur manual di Pengaturan bila perlu' : ''));
@@ -2439,7 +2653,7 @@ export async function runTranslation(project, cfg, o = {}) {
   };
   const groups = new Map();
   for (const e of todo) { if (!groups.has(e.original)) groups.set(e.original, []); groups.get(e.original).push(e); }
-  const units = [], hits = [], gl = parseGlossary(cfg.glossary), cn = parseNotes(cfg.charNotes), ecfg = effCfg(project, cfg); let uid = 0;
+  const units = [], hits = [], gl = parseGlossary(runCfg.glossary), cn = parseNotes(runCfg.charNotes), ecfg = effCfg(project, runCfg); let uid = 0;
   // Memori terjemahan: teks pendek yang mirip (beda angka/huruf besar) dan sudah diterjemahkan dipakai sebagai acuan agar pilihan katanya sama.
   const tm = new Map(), plain = (x) => maskText(x).tokens.length === 0;
   for (const e of all) if (e.original.length <= 120 && e.translation?.trim() && (e.status === 'done' || e.status === 'edited')) { const k = simNorm(e.original); if (!tm.has(k)) tm.set(k, e); }
@@ -2448,19 +2662,19 @@ export async function runTranslation(project, cfg, o = {}) {
     const exact = gl.find(([a]) => a.toLowerCase() === original.trim().toLowerCase());
     if (exact) { entries.forEach((e) => hits.push({ ...e, translation: exact[1], status: 'done', error: '' })); continue; }
     const sp = entries[0].meta?.speaker || '';
-    cands.push({ original, entries, terms: termsFor(gl, `${original}\n${sp}`), notes: notesFor(cn, sp) });
+    cands.push({ original, entries, isDialog: isDialogUnit(entries), terms: termsFor(gl, `${original}\n${sp}`), notes: notesFor(cn, sp) });
   }
   for (let i = 0; i < cands.length; i += 400) {
     if (signal?.aborted) { stat.stopped = true; return stat; }
     const chunk = cands.slice(i, i + 400);
-    const keys = await Promise.all(chunk.map((x) => cacheKey(project, cfg, x.original, x.terms, x.notes)));
+    const keys = await Promise.all(chunk.map((x) => cacheKey(project, x.isDialog ? runCfg : fastCfg, x.original, x.terms, x.notes)));
     const cached = await dbGetMany('cache', keys);
     for (let j = 0; j < chunk.length; j++) {
-      const { original, entries, terms, notes } = chunk[j], key = keys[j], c = cached[j];
+      const { original, entries, isDialog, terms, notes } = chunk[j], key = keys[j], c = cached[j];
       if (cacheOk(c, original, project.tgt)) { entries.forEach((e) => hits.push({ ...e, translation: c.text, status: 'done', error: '' })); continue; }
       const m = maskText(original), e0 = entries[0], p = pos.get(e0.id);
       units.push({
-        id: uid++, key, text: m.text, tokens: m.tokens, speaker: e0.meta?.speaker || '', entries, terms, notes, must: termsFor(gl, original),
+        id: uid++, key, text: m.text, tokens: m.tokens, speaker: e0.meta?.speaker || '', isDialog, entries, terms, notes, must: termsFor(gl, original),
         ref: (() => { const r0 = original.length <= 120 ? tm.get(simNorm(original)) : null; return r0 && r0.original !== original && plain(r0.original) && plain(r0.translation) ? { from: r0.original.slice(0, 160), to: r0.translation.slice(0, 160) } : null; })(),
         limit: entries.map((x) => limitFor(x, ecfg)).filter(Boolean).reduce((a, b) => (a ? { line: Math.min(a.line, b.line), lines: Math.min(a.lines, b.lines) } : b), null),
         maxChars: (() => { const v = entries.map((x) => labelLimit(x, cfg)).filter(Boolean); return v.length ? Math.min(...v) : 0; })(),
@@ -2473,55 +2687,89 @@ export async function runTranslation(project, cfg, o = {}) {
   const byId = new Map(units.map((u) => [u.id, u])), curText = new Map(); let streak = 0;
   // Gerbang bersama: bila provider membatasi (429), semua worker menunggu dan laju diturunkan bertahap, lalu pulih saat sukses.
   const gate = { until: 0, pace: 0 };
-  const guarded = async (m) => {
+  const makeGuarded = (chatFn) => async (m, onLine) => {
     const w = Math.max(gate.until - Date.now(), gate.pace);
     if (w > 1500) tick(prog());
     if (w > 0) await sleepSig(w, signal);
     try {
-      const r = await chat(m, signal);
+      const r = await chatFn(m, signal, onLine);
       gate.pace = gate.pace < 150 ? 0 : Math.floor(gate.pace / 2);
       if (auto && ++lim.okRun >= 2 && lim.cur < lim.max) { lim.cur++; lim.okRun = 0; }
       return r;
     } catch (e) {
       if (e.status === 429) {
-        if (auto) { lim.cur = Math.max(1, lim.cur - 1); lim.okRun = 0; }
-        gate.until = Math.max(gate.until, Date.now() + Math.min(60000, e.retryAfter ?? 1500));
+        const kCnt = Math.max(1, listApiKeys(runCfg.apiKey).length);
+        if (auto) { lim.cur = Math.max(1, lim.cur - Math.max(1, Math.floor(lim.cur * 0.25))); lim.okRun = 0; }
+        const waitMs = Math.min(60000, e.retryAfter ?? 1500);
+        gate.until = Math.max(gate.until, Date.now() + Math.max(400, Math.round(waitMs / kCnt)));
         gate.pace = Math.min(2000, gate.pace ? gate.pace * 2 : 250);
         throw new LlmError(e.message, { status: e.status, fatal: e.fatal, retryAfter: 0, split: e.split, noRetry: e.noRetry, usage: e.usage });
       }
       throw e;
     }
   };
+  const guardedMain = makeGuarded(chatMain), guardedFast = makeGuarded(chatFast);
   const checkFn = (id, t) => (!t.trim() ? UI.emptyTr : !unmaskText(t, byId.get(id).tokens).ok ? UI.tokenBad : stray(t) ? STRAY_MSG : foreignWords(t, byId.get(id).text).length ? foreignMsg(t, byId.get(id).text) : codeProblem(byId.get(id).text, t) || (lenOff(t, byId.get(id).text) ? LEN_MSG : '') || (numDiff(byId.get(id).text, t) ? NUM_MSG : ''));
   const onUsage = (u) => { stat.tokensIn += u?.prompt_tokens || 0; stat.tokensOut += u?.completion_tokens || 0; };
+  // Pisahkan penanda progres UI (countedIds) dan penanda tersimpan di DB (savedIds) agar tidak double-count maupun terlewat saat error/abort.
+  const countedIds = new Set(), savedIds = new Set();
+  const markCounted = (id) => {
+    if (countedIds.has(id)) return;
+    countedIds.add(id);
+    const u = byId.get(id);
+    if (u) n += u.entries.length;
+  };
   const saveOk = async (map) => {
     const upd = [], cache = [];
-    map.forEach((t, id) => { const u = byId.get(id), text = unmaskText(t, u.tokens).text; cache.push({ key: u.key, text, at: Date.now() }); u.entries.forEach((e) => upd.push({ ...e, translation: text, status: 'done', error: '' })); });
+    map.forEach((t, id) => {
+      if (savedIds.has(id)) return;
+      savedIds.add(id);
+      markCounted(id);
+      const u = byId.get(id), text = unmaskText(t, u.tokens).text;
+      cache.push({ key: u.key, text, at: Date.now() });
+      u.entries.forEach((e) => upd.push({ ...e, translation: text, status: 'done', error: '' }));
+    });
     if (cache.length) { await dbPutMany('cache', cache); await dbPutMany('entries', upd); }
     return upd.length;
   };
   const run = async (batch) => {
-    const keep = new Map(), o2 = { chat: guarded, retry: { signal }, src: project.src, tgt: project.tgt, context: batch[0].ctx, style: cfg.style, check: checkFn, onUsage, keep };
-    let r; const st = act.get(batch.bn); if (st) st.ph = 'menerjemahkan';
+    const useFast = batch.every((u) => !u.isDialog);
+    const keep = new Map();
+    const onStreamLine = (id) => {
+      if (countedIds.has(id)) return;
+      markCounted(id);
+      tick(prog());
+    };
+    const o2 = { chat: useFast ? guardedFast : guardedMain, retry: { signal }, src: project.src, tgt: project.tgt, context: batch[0].ctx, style: cfg.style, glossary: gl, charNotes: cn, check: checkFn, onUsage, keep, onStreamLine };
+    let r; const st = act.get(batch.bn); if (st) st.ph = useFast ? 'cepat' : 'menerjemahkan';
     try { r = await translateBatch(batch, o2); }
     catch (e) {
       let c = 0; try { c = await saveOk(keep); } catch { /* abaikan */ }
-      stat.done += c; n += c; tick(prog());
+      stat.done += c; tick(prog());
       throw e;
     }
     stat.expOut += batch.reduce((a, u) => a + u.text.length + 5, 0); stat.nb++;
     const upd = [], cache = [];
     r.ok.forEach((t, id) => {
+      if (savedIds.has(id)) return;
+      savedIds.add(id);
+      markCounted(id);
       const u = byId.get(id), text = unmaskText(t, u.tokens).text;
       curText.set(id, t);
       cache.push({ key: u.key, text, at: Date.now() });
       if (u.entries[0].original.length <= 120) { const k = simNorm(u.entries[0].original); if (!tm.has(k)) tm.set(k, { original: u.entries[0].original, translation: text }); }
-      u.entries.forEach((e) => upd.push({ ...e, translation: text, status: 'done', error: '' })); stat.done += u.entries.length;
+      u.entries.forEach((e) => upd.push({ ...e, translation: text, status: 'done', error: '' }));
+      stat.done += u.entries.length;
     });
-    r.fail.forEach((msg, id) => { byId.get(id).entries.forEach((e) => upd.push({ ...e, status: 'error', error: msg })); stat.error += byId.get(id).entries.length; });
+    r.fail.forEach((msg, id) => {
+      markCounted(id);
+      const u = byId.get(id);
+      u.entries.forEach((e) => upd.push({ ...e, status: 'error', error: msg }));
+      stat.error += u.entries.length;
+    });
     if (cache.length) await dbPutMany('cache', cache);
     if (upd.length) await dbPutMany('entries', upd);
-    n += upd.length; tick(prog());
+    tick(prog());
     streak = r.ok.size ? 0 : streak + 1;
     if (streak >= 3) throw new LlmError(UI.tooMany, { fatal: true });
   };
@@ -2537,7 +2785,7 @@ export async function runTranslation(project, cfg, o = {}) {
       while (lim.active >= lim.cur) await sleepSig(50, signal);
       lim.active++; const bn = ++bcount; act.set(bn, { n: fb.length, t0: Date.now(), ph: 'memeriksa' });
       try {
-        const r2 = await translateBatch(fb, { chat: guarded, retry: { signal }, src: project.src, tgt: project.tgt, context: fb[0].ctx, style: cfg.style, check: checkFn, onUsage });
+        const r2 = await translateBatch(fb, { chat: guardedMain, retry: { signal }, src: project.src, tgt: project.tgt, context: fb[0].ctx, style: cfg.style, glossary: gl, charNotes: cn, check: checkFn, onUsage });
         const upd = [], cache = [];
         r2.ok.forEach((t, id) => {
           const u = byId.get(id), prev = curText.get(id);
@@ -2552,9 +2800,11 @@ export async function runTranslation(project, cfg, o = {}) {
     });
   };
   gateRef = gate; const iv = setInterval(() => tick(prog()), 1000);
+  const uiUnits = units.filter((u) => !u.isDialog), dlgUnits = units.filter((u) => u.isDialog);
+  const allBatches = [...makeBatches(uiUnits, eff.batchSize, eff.maxChars), ...makeBatches(dlgUnits, eff.batchSize, eff.maxChars)];
   try {
-    await runPool(makeBatches(units, eff.batchSize, eff.maxChars), eff.concurrency, eff.delay, signal, work);
-    const fixRounds = Math.max(0, Math.min(2, Number.isFinite(Number(cfg.fixRounds)) ? Math.round(Number(cfg.fixRounds)) : 1));
+    await runPool(allBatches, eff.concurrency, eff.delay, signal, work);
+    const fixRounds = Math.max(0, Math.min(2, Number.isFinite(Number(runCfg.fixRounds)) ? Math.round(Number(runCfg.fixRounds)) : 0));
     if (fixRounds > 0 && curText.size && !signal?.aborted) {
       const gItems = units.filter((u) => curText.has(u.id) && glossMiss(u, curText.get(u.id)).length)
         .map((u) => ({ ...u, hint: `Your previous translation missed required glossary terms: ${glossMiss(u, curText.get(u.id)).map(([a, b]) => `${a} -> ${b}`).join('; ')}. Use them exactly.` }));
@@ -2795,10 +3045,19 @@ async function viewProyek() {
     lock(true); bar.removeAttribute('value'); msg.className = 'mut'; msg.textContent = `Mengimpor ${files.length} file…`;
     await new Promise((r) => setTimeout(r, 50)); // beri waktu layar menampilkan pesan sebelum kerja berat
     try {
-      const p = await importProject(files, src, (t, d, n) => { msg.textContent = t; if (n) { bar.max = n; bar.value = d; } else bar.removeAttribute('value'); }, { allow: (await loadConfig()).pluginAllow });
+      const cfgImp = await loadConfig();
+      const p = await importProject(files, src, (t, d, n) => { msg.textContent = t; if (n) { bar.max = n; bar.value = d; } else bar.removeAttribute('value'); }, { allow: cfgImp.pluginAllow });
+      let autoAdded = 0;
+      if (p.total && cfgImp.autoGlossary !== false) {
+        try {
+          const allImp = await dbQuery('entries', 'projectId', p.id);
+          const ag = await autoFillGlossary(p, allImp, cfgImp, { latinOnly: true, save: true });
+          autoAdded = ag.added;
+        } catch { /* abaikan */ }
+      }
       storageStatus(true).catch(() => {});
       importNote = p.total
-        ? { text: `Impor selesai. ${p.total} teks dari ${p.files} file${p.broken.length ? `, ${p.broken.length} file rusak dilewati` : ''}. Lanjut ke tab Translate` }
+        ? { text: `Impor selesai. ${p.total} teks dari ${p.files} file${p.broken.length ? `, ${p.broken.length} file rusak dilewati` : ''}${autoAdded ? ` · ${autoAdded} nama karakter otomatis masuk glosarium` : ''}. Lanjut ke tab Translate` }
         : { bad: true, text: UI.emptyImp };
       await render();
     } catch (e) { lock(false); msg.className = 'err'; msg.textContent = e.message; }
@@ -2833,7 +3092,7 @@ async function viewProyek() {
   const out = [box, langCard];
   const p = await currentProject();
   if (p) out.push(card(h('h2', {}, 'Ringkasan'),
-    kv(`Engine: ${p.engine}\nSumber: ${srcLabel(p.src)}\nFile data: ${p.files}${p.broken.length ? ` (rusak: ${p.broken.length})` : ''}\nTotal teks: ${p.total}\n${p.langFile ? `Jenis: file bahasa (kunci dan struktur tetap)\nDilewati (hanya kunci/kode): ${p.keySkipped || 0}` : `Plugin message: ${p.msgPlugins?.length ? `${p.msgPlugins.join(', ')} (pemecahan baris manual dimatikan${p.msgPlugins.some((n) => WW_PLUGIN.test(n)) ? '; dialog diberi <WordWrap> saat ekspor' : ''})` : p.pluginsSeen ? 'tidak ada (pemecahan baris manual aktif)' : 'tidak diketahui (js/plugins.js tidak ikut dipilih)'}`}`),
+    kv(`Engine: ${p.engine}\nSumber: ${srcLabel(p.src)}\nFile data: ${p.files}${p.broken.length ? ` (rusak: ${p.broken.length})` : ''}\nTotal teks: ${p.total}\n${p.langFile ? `Jenis: file bahasa (kunci dan struktur tetap)\nDilewati (hanya kunci/kode): ${p.keySkipped || 0}` : `Plugin message: ${p.msgPlugins?.length ? `${p.msgPlugins.join(', ')} (pemecahan baris manual dimatikan${p.msgPlugins.some((n) => WW_PLUGIN.test(n)) ? '; dialog diberi <WordWrap> saat ekspor' : ''})` : p.pluginsSeen ? 'tidak ada (pemecahan baris otomatis aktif)' : 'tidak diketahui (js/plugins.js tidak ikut dipilih)'}\nLayout kotak teks: ${ENGINE_WRAP[p.engine] ? `otomatis ${p.engine} (${ENGINE_WRAP[p.engine].wrapWidth} kar / ${ENGINE_WRAP[p.engine].wrapFace} dengan face)` : 'mengikuti Pengaturan'}`}`),
     p.paramNote ? h('p', { class: 'err' }, p.paramNote) : '',
     h('details', { class: 'fold-in', ...((uiGet('diag', (p.scriptsDiag?.hits || p.scriptsDiag?.error || p.gaps?.length) ? '1' : '0') === '1') ? { open: '' } : {}), ontoggle: (e) => uiSet('diag', e.currentTarget.open ? '1' : '0') },
       h('summary', {}, (p.scriptsDiag?.hits || p.scriptsDiag?.error || p.gaps?.length) ? 'Diagnostik impor (ada temuan)' : 'Diagnostik impor'),
@@ -2940,7 +3199,7 @@ async function startJob(opts = {}) {
   if (job.running) return;
   const cfg = await loadConfig(), p = await currentProject();
   job.err = false;
-  if (!cfg.apiKey) { job.err = true; job.text = UI.noKey; return paintJob(); }
+  if (!pickApiKey(cfg.apiKey)) { job.err = true; job.text = UI.noKey; return paintJob(); }
   const ids = Array.isArray(opts.ids) ? new Set(opts.ids) : null;
   const cats = !ids && catSel.pid === p.id && catSel.set ? [...catSel.set] : null;
   if (cats && !cats.length) { job.err = true; job.text = 'Pilih minimal satu kategori dulu'; return paintJob(); }
@@ -2992,8 +3251,11 @@ async function viewTranslate() {
     const pickedAll = [...todoBy.keys()].every((k) => catSel.set.has(k));
     const scoped = pickedAll ? all : all.filter((e) => !TODO.has(e.status) || catSel.set.has(e.category));
     const est = estimateCost(scoped, cfg, p.src);
+    const pr = SPEED_PRESETS[cfg.speedPreset] || SPEED_PRESETS.fast;
+    const kCnt = Math.max(1, listApiKeys(cfg.apiKey).length);
+    const autoConc = Math.min(36, Math.max(pr.minConc, pr.concPerKey * kCnt));
     const money = est.cost === null ? 'isi harga token di Pengaturan' : `sekitar ${est.cost.toFixed(4)} (satuan mengikuti harga di Pengaturan)`;
-    return `${est.auto ? `Mode otomatis: ${est.batchSize} teks per batch, konkurensi menyesuaikan\n` : ''}Perkiraan kasar: ${est.items} teks unik, ${est.batches} batch\nToken masuk ${est.inTok}, keluar ${est.outTok}\nBiaya: ${money}\nBelum menghitung cache.`;
+    return `${est.auto ? `Mode ${pr.label}: ~${est.batchSize} teks/batch · otomatis hingga ${autoConc} paralel (${kCnt} API key)\n` : ''}Perkiraan kasar: ${est.items} teks unik, ${est.batches} batch\nToken masuk ${est.inTok}, keluar ${est.outTok}\nBiaya: ${money}\nBelum menghitung cache.`;
   };
   const estP = h('p', { class: 'mut' }, estText());
   const setCats = (on) => {
@@ -3016,6 +3278,14 @@ async function viewTranslate() {
   }
   const out = [
     card(h('h2', {}, 'Bahasa'), h('label', {}, 'Sumber'), h('p', { class: 'mut' }, srcLabel(p.src)), h('label', {}, 'Target'), tgt),
+    card(h('h2', {}, 'Mode Kecepatan (1-Klik)'),
+      h('div', { class: 'row' }, ...Object.entries(SPEED_PRESETS).map(([k, pr]) =>
+        h('button', { class: (cfg.speedPreset || 'fast') === k ? 'pri' : '', onclick: async () => {
+          const next = { ...cfg, speedPreset: k, auto: true, fast: pr.fast, fixRounds: pr.fixRounds, batchSize: pr.maxBatch, maxChars: pr.maxChars, concurrency: Math.min(36, pr.concPerKey * Math.max(1, listApiKeys(cfg.apiKey).length)), delay: 0 };
+          await saveConfig(next);
+          await render();
+        } }, pr.label))),
+      h('p', { class: 'mut' }, (SPEED_PRESETS[cfg.speedPreset] || SPEED_PRESETS.fast).desc)),
     card(h('h2', {}, 'Status'), ['pending', 'translating', 'done', 'edited', 'error', 'skipped'].filter(cnt).map((s) => h('span', { class: 'badge' }, `${s} ${cnt(s)}`)),
       estP),
     backupNag(p, cnt('done') + cnt('edited')),
@@ -3054,37 +3324,42 @@ async function viewTranslate() {
           b.disabled = false; if (bad.length) render();
         } }, 'Periksa hasil'), m);
     })() : '',
-    h('p', { class: 'mut' }, `Teks dikirim ke provider yang dipilih (${cfg.baseUrl}) dengan model ${cfg.model}.`),
+    h('p', { class: 'mut' }, `Teks dikirim ke provider yang dipilih (${cfg.baseUrl}) dengan model ${cfg.model}${cfg.fastModel ? ` (UI/label: ${cfg.fastModel})` : ''}.`),
     actionBar(bar, txt, h('div', { class: 'row' }, start, stop)),
   ];
   paintJob(true);
   return out;
 }
 const FIELDS = [
-  ['baseUrl', 'Base URL', 'url'], ['apiKey', 'API key', 'password'], ['model', 'Model', 'text'], ['extraBody', 'Body tambahan JSON (opsional)', 'text'], ['temperature', 'Temperature (0 sampai 2)', 'number'],
-  ['batchSize', 'Ukuran batch (teks)', 'number'], ['maxChars', 'Batas karakter per batch', 'number'], ['concurrency', 'Konkurensi maks (1 sampai 12)', 'number'],
+  ['baseUrl', 'Base URL', 'url'], ['apiKey', 'API key (bisa banyak, pisah baris baru)', 'password'], ['model', 'Model utama (dialog & cerita)', 'text'], ['fastModel', 'Model cepat untuk teks UI/label (opsional)', 'text'], ['extraBody', 'Body tambahan JSON (opsional)', 'text'], ['temperature', 'Temperature (0 sampai 2)', 'number'],
+  ['batchSize', 'Ukuran batch (teks)', 'number'], ['maxChars', 'Batas karakter per batch', 'number'], ['concurrency', 'Konkurensi maks (1 sampai 36)', 'number'],
   ['delay', 'Jeda antar request (ms)', 'number'], ['timeout', 'Batas waktu per request (detik)', 'number'], ['maxTokens', 'Batas token keluar per request (0 = otomatis)', 'number'], ['fixRounds', 'Putaran perbaikan otomatis (0 = mati, 1 = hemat, 2 = penuh)', 'number'], ['wrapWidth', 'Lebar baris maks tanpa face (0 = mati)', 'number'], ['wrapFace', 'Lebar baris maks dengan face', 'number'], ['wrapRows', 'Baris maks per kotak pesan (lebihnya dipecah jadi kotak baru)', 'number'], ['wrapFont', 'Font untuk ukur piksel (mis. Arial, Verdana)', 'text'], ['wrapFontSize', 'Ukuran font game (px, bawaan MV/MZ 28)', 'number'], ['wrapBox', 'Lebar area teks tanpa face (px)', 'number'], ['wrapBoxFace', 'Lebar area teks dengan face (px)', 'number'], ['priceIn', 'Harga token masuk per 1 juta', 'number'], ['priceOut', 'Harga token keluar per 1 juta', 'number'],
 ];
 async function viewSettings() {
   const c = await loadConfig(), msg = h('p', { class: 'mut' }), inp = {};
   const form = FIELDS.flatMap(([k, label, type]) => {
-    inp[k] = h('input', { type, value: String(c[k]), autocomplete: 'off', ...(type === 'number' ? { step: 'any', inputmode: 'decimal' } : {}) });
+    inp[k] = k === 'apiKey'
+      ? h('textarea', { rows: '2', spellcheck: 'false', autocomplete: 'off', placeholder: 'sk-... (satu key per baris untuk rotasi otomatis)' }, String(c[k] || ''))
+      : h('input', { type, value: String(c[k] ?? ''), autocomplete: 'off', ...(k === 'fastModel' ? { placeholder: 'mis. google/gemini-2.5-flash-lite (kosong = pakai model utama)' } : {}), ...(type === 'number' ? { step: 'any', inputmode: 'decimal' } : {}) });
     return [h('label', {}, label), inp[k]];
   });
   const allowTa = h('textarea', { rows: '6', spellcheck: 'false', autocomplete: 'off', placeholder: 'param auto\nparam !NamaPlugin.parameterYangDikecualikan\nmz NamaPlugin.namaPerintah.namaArgumen\nmv NamaPerintah\nparam NamaPlugin.namaParameter' }, c.pluginAllow || '');
   const styleTa = h('textarea', { rows: '8', spellcheck: 'false' }, c.style ?? DEFAULT_STYLE), notesTa = h('textarea', { rows: '5', spellcheck: 'false', autocomplete: 'off', placeholder: 'アリス: sopan, pakai saya/Anda\nバルト: preman, pakai gue/lo, kasar' }, c.charNotes || '');
   const glossTa = h('textarea', { rows: '6', spellcheck: 'false', autocomplete: 'off', placeholder: 'アリス = Alice\nポーション = Ramuan' }, c.glossary || '');
+  let speedPreset = SPEED_PRESETS[c.speedPreset] ? c.speedPreset : 'fast';
   const remember = h('input', { type: 'checkbox', ...(c.remember ? { checked: '' } : {}) });
   const autoCb = h('input', { type: 'checkbox', ...(c.auto !== false ? { checked: '' } : {}) });
+  const autoLayoutCb = h('input', { type: 'checkbox', ...(c.autoLayout !== false ? { checked: '' } : {}) });
+  const autoGlossCb = h('input', { type: 'checkbox', ...(c.autoGlossary !== false ? { checked: '' } : {}) });
   const pxCb = h('input', { type: 'checkbox', ...(c.wrapPx ? { checked: '' } : {}) });
   const tagCb = h('input', { type: 'checkbox', ...(c.msgWrap !== 'off' ? { checked: '' } : {}) });
   const labelCb = h('input', { type: 'checkbox', ...(c.labelMax !== false ? { checked: '' } : {}) });
   const fast = h('input', { type: 'checkbox', ...(c.fast ? { checked: '' } : {}) });
   const num = (k, lo, hi) => Math.min(hi, Math.max(lo, Number(inp[k].value) || lo));
   const gather = () => ({
-    baseUrl: inp.baseUrl.value.trim(), apiKey: inp.apiKey.value.trim(), remember: remember.checked, model: inp.model.value.trim() || DEFAULT_CONFIG.model, extraBody: inp.extraBody.value.trim(),
-    temperature: num('temperature', 0, 2), batchSize: Math.round(num('batchSize', 1, 100)), maxChars: Math.round(num('maxChars', 500, 12000)),
-    concurrency: Math.round(num('concurrency', 1, 12)), delay: Math.round(num('delay', 0, 10000)), timeout: Math.round(num('timeout', 10, 600)), maxTokens: Math.round(num('maxTokens', 0, 200000)), fixRounds: Math.round(num('fixRounds', 0, 2)), wrapWidth: Math.round(num('wrapWidth', 0, 200)), wrapFace: Math.round(num('wrapFace', 0, 200)), wrapRows: Math.round(num('wrapRows', 1, 12)), wrapPx: pxCb.checked, wrapFont: inp.wrapFont.value.trim() || 'Arial', wrapFontSize: Math.round(num('wrapFontSize', 8, 96)), wrapBox: Math.round(num('wrapBox', 0, 4000)), wrapBoxFace: Math.round(num('wrapBoxFace', 0, 4000)), msgWrap: tagCb.checked ? 'tag' : 'off', labelMax: labelCb.checked, fast: fast.checked, auto: autoCb.checked, pluginAllow: allowTa.value, glossary: glossTa.value, style: styleTa.value, charNotes: notesTa.value, priceIn: num('priceIn', 0, 1e6), priceOut: num('priceOut', 0, 1e6),
+    baseUrl: inp.baseUrl.value.trim(), apiKey: inp.apiKey.value.trim(), remember: remember.checked, model: inp.model.value.trim() || DEFAULT_CONFIG.model, fastModel: inp.fastModel.value.trim(), extraBody: inp.extraBody.value.trim(),
+    speedPreset, temperature: num('temperature', 0, 2), batchSize: Math.round(num('batchSize', 1, 100)), maxChars: Math.round(num('maxChars', 500, 12000)),
+    concurrency: Math.round(num('concurrency', 1, 36)), delay: Math.round(num('delay', 0, 10000)), timeout: Math.round(num('timeout', 10, 600)), maxTokens: Math.round(num('maxTokens', 0, 200000)), fixRounds: Math.round(num('fixRounds', 0, 2)), wrapWidth: Math.round(num('wrapWidth', 0, 200)), wrapFace: Math.round(num('wrapFace', 0, 200)), wrapRows: Math.round(num('wrapRows', 1, 12)), wrapPx: pxCb.checked, wrapFont: inp.wrapFont.value.trim() || 'Arial', wrapFontSize: Math.round(num('wrapFontSize', 8, 96)), wrapBox: Math.round(num('wrapBox', 0, 4000)), wrapBoxFace: Math.round(num('wrapBoxFace', 0, 4000)), msgWrap: tagCb.checked ? 'tag' : 'off', labelMax: labelCb.checked, autoLayout: autoLayoutCb.checked, autoGlossary: autoGlossCb.checked, fast: fast.checked, auto: autoCb.checked, pluginAllow: allowTa.value, glossary: glossTa.value, style: styleTa.value, charNotes: notesTa.value, priceIn: num('priceIn', 0, 1e6), priceOut: num('priceOut', 0, 1e6), v3Auto: true,
   });
   const wipeBtn = h('button', { class: 'danger', disabled: '', onclick: async () => { try { await resetAll((m) => say(m, true)); location.hash = '#/proyek'; location.reload(); } catch (e) { say(e.message, true); } } }, 'Hapus semua data');
   const wipe = h('input', { type: 'text', placeholder: 'HAPUS', autocomplete: 'off', oninput: (e) => { wipeBtn.disabled = e.target.value !== 'HAPUS'; } });
@@ -3098,7 +3373,7 @@ async function viewSettings() {
     say('Menguji koneksi…');
     try {
       const t0 = Date.now(), r = await llmChat(n, buildMessages({ src: 'ja', tgt: 'id', units: [{ id: 0, text: 'こんにちは' }], context: [] }));
-      const t = toArray(parseJsonLoose(r.text))?.[0]?.text, tok = r.usage?.completion_tokens;
+      const t = parseResponseItems(r.text, new Set([0]))?.[0]?.text, tok = r.usage?.completion_tokens;
       // Jawaban sependek ini wajarnya di bawah sekitar 40 token keluar; jauh di atas itu berarti model memakai mode berpikir.
       say(t ? `Terhubung. Contoh hasil: ${t}\nWaktu ${((Date.now() - t0) / 1000).toFixed(1)} dtk, token keluar ${tok ?? 'tidak dilaporkan'}${tok > 120 ? ' (tinggi: model kemungkinan memakai mode berpikir)' : ''}` : 'Terhubung, tetapi format respons tidak sesuai. Coba model lain', !t);
     } catch (e) { say(e.message, true); }
@@ -3121,7 +3396,7 @@ async function viewSettings() {
               const part = jp.slice(i, i + 40); say(`Menulis romaji ${Math.min(i + 40, jp.length)} dari ${jp.length} nama…`);
               const units = part.map((t, j) => ({ id: j, text: t, hint: 'Character name: write it in Latin letters (romaji), e.g. 田中 -> Tanaka. Do not translate the meaning. Reply with the name only.' }));
               const r = await llmChat(cfg, buildMessages({ src: 'ja', tgt: 'id', units, context: [] }));
-              (toArray(parseJsonLoose(r.text)) || []).forEach((x) => { const s = part[Number(x?.id)], t = String(x?.text ?? '').trim(); if (s && t && !NAME_CJK.test(t) && !/[=\n]/.test(t)) map.set(s, t); });
+              (parseResponseItems(r.text) || []).forEach((x) => { const s = part[Number(x?.id)], t = String(x?.text ?? '').trim(); if (s && t && !NAME_CJK.test(t) && !/[=\n]/.test(t)) map.set(s, t); });
             }
           } catch (e) { note = ` Pembuatan romaji berhenti: ${e.message}`; }
         }
@@ -3132,20 +3407,50 @@ async function viewSettings() {
       say(`${names.length} nama ditambahkan di akhir kolom glosarium (${fromBox.length} dari kolom nama, ${fromText.length} dari baris pertama dialog, ${fromActor.length} dari database aktor). Nama berhuruf latin dibiarkan sama; ubah bila mau (mis. Rose = Mawar). ${blank ? `${blank} baris masih kosong dan belum dipakai sampai kamu isi. ` : ''}Periksa, lalu tekan Simpan.${note}`, !!note);
     } catch (e) { say(e.message, true); } finally { btn.disabled = false; }
   } }, 'Ambil nama pembicara dari proyek');
+  const presetInfo = h('p', { class: 'mut' }), presetBtns = {};
+  const paintPreset = () => {
+    const pr = SPEED_PRESETS[speedPreset] || SPEED_PRESETS.fast;
+    const kCnt = Math.max(1, listApiKeys(inp.apiKey.value).length);
+    const autoConc = Math.min(36, Math.max(pr.minConc, pr.concPerKey * kCnt));
+    Object.entries(presetBtns).forEach(([k, b]) => { b.className = k === speedPreset ? 'pri' : ''; });
+    presetInfo.textContent = `${pr.desc}\nAuto-konkurensi: hingga ${autoConc} batch paralel (${kCnt} API key), turun-naik otomatis bila terkena limit 429.`;
+  };
+  const applyPreset = async (k) => {
+    speedPreset = k;
+    const pr = SPEED_PRESETS[k] || SPEED_PRESETS.fast;
+    const kCnt = Math.max(1, listApiKeys(inp.apiKey.value).length);
+    autoCb.checked = true;
+    fast.checked = pr.fast;
+    inp.fixRounds.value = String(pr.fixRounds);
+    inp.batchSize.value = String(pr.maxBatch);
+    inp.maxChars.value = String(pr.maxChars);
+    inp.concurrency.value = String(Math.min(36, Math.max(pr.minConc, pr.concPerKey * kCnt)));
+    inp.delay.value = '0';
+    paintPreset();
+    await save();
+  };
+  Object.entries(SPEED_PRESETS).forEach(([k, pr]) => { presetBtns[k] = h('button', { onclick: () => applyPreset(k) }, pr.label); });
+  inp.apiKey.addEventListener('input', paintPreset);
+  paintPreset();
   const pair = {}; FIELDS.forEach(([k], i) => { pair[k] = [form[i * 2], form[i * 2 + 1]]; });
-  const advKeys = FIELDS.map(([k]) => k).filter((k) => !['baseUrl', 'apiKey', 'model'].includes(k));
+  const advKeys = FIELDS.map(([k]) => k).filter((k) => !['baseUrl', 'apiKey', 'model', 'fastModel'].includes(k));
   return [
-    card(h('h2', {}, 'Koneksi LLM'), ...pair.baseUrl, ...pair.apiKey, ...pair.model,
+    card(h('h2', {}, 'Koneksi LLM'), ...pair.baseUrl, ...pair.apiKey, ...pair.model, ...pair.fastModel,
       h('label', { class: 'chk' }, remember, 'Ingat key di perangkat ini'),
       h('p', { class: 'mut' }, 'Key hanya dikirim ke base URL di atas. Jangan aktifkan di perangkat bersama.')),
+    card(h('h2', {}, 'Otomatisasi & Mode Kecepatan'),
+      h('div', { class: 'row' }, ...Object.values(presetBtns)),
+      presetInfo,
+      h('label', { class: 'chk' }, autoLayoutCb, 'Auto-layout kotak teks & plugin sesuai engine (MV/MZ/VX Ace)'),
+      h('label', { class: 'chk' }, autoGlossCb, 'Auto-isi glosarium nama karakter saat impor & sebelum translate')),
     card(h('h2', {}, 'Gaya bahasa'), h('p', { class: 'mut' }, 'Dikirim ke model di setiap batch. Kosongkan untuk memakai gaya bawaan model. Berlaku untuk terjemahan berikutnya; teks yang sudah selesai tidak berubah.'), styleTa,
       h('label', {}, 'Catatan per karakter (nama pembicara: gaya bicara)'), notesTa,
       h('button', { onclick: () => { styleTa.value = DEFAULT_STYLE; } }, 'Pulihkan gaya bawaan')),
-    card(h('h2', {}, 'Glosarium (opsional)'), h('p', { class: 'mut' }, 'Satu baris per istilah: sumber = terjemahan. Istilah dicocokkan tanpa membedakan huruf besar/kecil dan dikirim ke model bersama teks yang memuatnya. Bila hasilnya tidak memakai padanan istilah, teks itu diterjemah ulang sekali. Teks yang isinya persis satu istilah diterjemahkan langsung tanpa model. Teks mirip yang sudah diterjemahkan dipakai sebagai acuan agar pilihan katanya sama. Berlaku untuk terjemahan berikutnya; teks yang sudah selesai tidak diubah. Untuk yang sudah selesai, pakai filter Review "Glosarium tidak dipakai" dan "Terjemahan tidak konsisten".'), glossTa,
-      nameBtn, h('p', { class: 'mut' }, 'Mengisi nama dari kolom nama Show Text, database aktor, dan baris pertama dialog ([Nama], 【Nama】, \\n<Nama>) di proyek aktif. Nama Jepang diubah ke huruf latin lewat model (butuh API key). Hasilnya hanya ditambahkan ke kolom di atas dan baru tersimpan setelah kamu tekan Simpan.')),
-    fold('Lanjutan',
-      h('label', { class: 'chk' }, autoCb, 'Atur kecepatan otomatis (disarankan)'),
-      h('p', { class: 'mut' }, 'Ukuran batch dan konkurensi diatur sendiri mengikuti panjang teks dan respons provider. Isian ukuran batch, batas karakter, konkurensi, dan jeda di bawah baru dipakai kalau ini dimatikan.'),
+    card(h('h2', {}, 'Glosarium (opsional)'), h('p', { class: 'mut' }, 'Satu baris per istilah: sumber = terjemahan. Nama karakter terdeteksi otomatis saat impor dan sebelum translate; kamu tetap bisa menambah atau mengedit manual di sini.'), glossTa,
+      nameBtn, h('p', { class: 'mut' }, 'Mengisi nama dari kolom nama Show Text, database aktor, dan baris pertama dialog ([Nama], 【Nama】, \\n<Nama>) di proyek aktif secara manual.')),
+    fold('Lanjutan (manual)',
+      h('label', { class: 'chk' }, autoCb, 'Atur kecepatan & preset otomatis (disarankan)'),
+      h('p', { class: 'mut' }, 'Ukuran batch, konkurensi, mode berpikir, dan putaran perbaikan mengikuti tombol preset di atas serta jumlah API key. Isian manual di bawah baru dipakai kalau ini dimatikan.'),
       ...advKeys.flatMap((k) => (k === 'wrapFont' ? [h('label', { class: 'chk' }, pxCb, 'Ukur lebar baris dalam piksel (untuk font proporsional)'), h('p', { class: 'mut' }, 'Bila aktif, pemecahan baris memakai lebar piksel di bawah (bukan jumlah karakter di atas): font, ukuran font, dan lebar area teks game. Bawaan MV: font 28 px, area teks 780 px tanpa face dan 612 px dengan face. Sesuaikan untuk MZ, resolusi lain, atau font yang diganti plugin. Hasil ukur memakai font di perangkat ini, jadi sisakan sedikit ruang.'), ...pair[k]] : pair[k])),
       h('label', { class: 'chk' }, tagCb, 'Plugin Message Core (YEP/VisuMZ): gabung baris dan beri <WordWrap>'),
       h('p', { class: 'mut' }, 'Berlaku saat ekspor bila game memakai YEP_MessageCore atau VisuMZ_1_MessageCore. Tiap dialog dijadikan satu baris dengan <WordWrap> di awal agar plugin yang memecah baris. Dialog yang diperkirakan lebih dari batas baris dipecah jadi kotak baru memakai lebar dan baris maks di atas. Dialog yang memuat </WordWrap> dibiarkan. Matikan bila game mengatur wrap-nya sendiri.'),
@@ -3610,7 +3915,7 @@ async function viewEkspor() {
   const btn = h('button', { class: 'pri', onclick: async () => {
     btn.disabled = true; out.replaceChildren(h('p', { class: 'mut' }, 'Memeriksa dengan diff guard…'));
     try {
-      const sp = wrapSpec(cfg), r = await exportProject(p, cfg.model, sp.width || sp.face || (cfg.msgWrap !== 'off' && p.msgPlugins?.length) ? sp : null, cfg.msgWrap);
+      const ecfg = engineCfg(p, cfg), sp = wrapSpec(ecfg), r = await exportProject(p, cfg.model, sp.width || sp.face || (cfg.msgWrap !== 'off' && p.msgPlugins?.length) ? sp : null, cfg.msgWrap);
       if (!r.ok) out.replaceChildren(card(h('h2', {}, 'Ekspor dibatalkan'),
         h('p', { class: 'err' }, r.empty ? UI.exportEmpty : 'Diff guard menolak hasil. Tidak ada file dibuat. Perbaiki lalu coba lagi'), r.problems.map((x) => h('p', { class: 'mut' }, x))), warnCard(r));
       else {
